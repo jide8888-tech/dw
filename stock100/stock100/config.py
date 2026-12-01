@@ -44,6 +44,10 @@ DEFAULTS = {
                        "trail_pcts": [3.0, 5.0], "half_take_pct": 3.0, "half_trail_pct": 5.0,
                        "confirm_min": 10, "confirm_drop_pct": 1.0, "confirm_trail_pct": 3.0},
               "exclude_new_listing": True,     # 상장 첫날 종목은 신호 제외
+              # 가격대 분석 (저녁에 신호 종목 일봉으로 위 저항·아래 지지·손익비 계산, 표시만)
+              "levels": {"lookback_days": 60, "near_pct": 3.0, "surge_pct": 15.0, "surge_lookback_days": 20,
+                         "profile_bins": 40, "profile_ratio": 1.5, "room_big_pct": 10.0, "same_price_pct": 0.5,
+                         "price_limit_pct": 30.0},
               # 신호 표시: 테마동반 = 15분 안에 같은 테마 3종목 이상(계열사는 1개로) 신호 / 급락반등 = 전일 대비 -10% 이하
               "tags": {"theme_window_min": 15, "theme_min_stocks": 3, "crash_pct": -10.0,
                        "rs_min_pct": 4.0, "rs_max_pct": 15.0,      # 상대강도 = 신호 때 전일 대비 +4~+15%

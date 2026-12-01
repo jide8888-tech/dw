@@ -87,6 +87,13 @@ CREATE TABLE IF NOT EXISTS minute_bars (        -- 매수 신호 종목의 1분�
 CREATE TABLE IF NOT EXISTS stock_themes (       -- 종목이 속한 테마 (키움 종목별 테마 조회, 7일 캐시)
     code TEXT PRIMARY KEY, themes TEXT, updated TEXT
 );
+CREATE TABLE IF NOT EXISTS daily_bars (         -- 매수 신호 종목의 일봉 (가격대 분석: 저항·지지·매물대)
+    code TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL, volume INTEGER,
+    PRIMARY KEY (code, date)
+);
+CREATE TABLE IF NOT EXISTS daily_fetch (        -- 일봉을 어느 기간까지 받아 두었나 (상장 직후처럼 일봉이 짧아도 다시 안 받게)
+    code TEXT PRIMARY KEY, start TEXT, end TEXT
+);
 CREATE TABLE IF NOT EXISTS theme_members (      -- 키움 전체 테마의 구성 종목 (ka90001 전체 + ka90002, 주 1회)
     theme TEXT, code TEXT, name TEXT, updated TEXT,
     PRIMARY KEY (theme, code)
@@ -106,7 +113,11 @@ def connect(path: Path) -> sqlite3.Connection:
     con.executescript(SCHEMA)
     for table, col in (("watch_ticks2", "d_ret REAL"), ("watch_signals2", "d_ret REAL"),   # 이전 DB 이어 쓰기
                        ("watch_signals2", "tags TEXT"), ("watch_outcomes", "tags TEXT"),
-                       ("watch_signals2", "breadth REAL"), ("watch_outcomes", "breadth REAL")):   # 시장 상승비율(%)
+                       ("watch_signals2", "breadth REAL"), ("watch_outcomes", "breadth REAL"),   # 시장 상승비율(%)
+                       # 가격대: 위 저항까지 % / 위 저항 / 아래 지지까지 % / 아래 지지 / 손익비 / 위치
+                       ("watch_outcomes", "lv_up REAL"), ("watch_outcomes", "lv_res TEXT"),
+                       ("watch_outcomes", "lv_dn REAL"), ("watch_outcomes", "lv_sup TEXT"),
+                       ("watch_outcomes", "lv_rr REAL"), ("watch_outcomes", "lv_pos TEXT")):
         if col.split()[0] not in {r[1] for r in con.execute(f"PRAGMA table_info({table})")}:
             con.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
     return con

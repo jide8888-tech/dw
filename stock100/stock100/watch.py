@@ -795,6 +795,11 @@ def report(cfg, con, src, date, quiet=False):
     k = retag(con, cfg)         # 지난 기록 전체에 하락중반등·전일급등·시장강세/약세·테마동반 (누적 '태그별성과' 용)
     if k and not quiet:
         print(f"[감시] 신호 {k}건의 표시(하락중반등·전일급등·시장강세/약세·테마동반)를 다시 계산했습니다.")
+    from . import levels
+    nd = levels.fetch_daily(con, src, cfg, quiet=quiet)     # 가격대 분석: 신호 종목 일봉 (과거 신호 포함, 처음 한 번 오래 걸림)
+    nl = levels.fill(con, cfg)
+    if not quiet:
+        print(f"[감시] 일봉 {nd}종목 받음, 매수 신호 {nl}건의 가격대(위 저항·아래 지지·손익비) 계산")
     path = write_excel(cfg, con, date, unis, cfg.sub("watch") / f"{iso(date)}_실시간감시.xlsx")
     if not quiet:
         print(f"[감시] 1분봉 {n}종목 반영, 신호 후 움직임·매도 방법 비교 갱신 → {path}")
@@ -826,6 +831,18 @@ def _mid_market(r):
 
 
 # 엑셀 '태그별성과'의 구분 (한 신호가 여러 구분에 들어갈 수 있음)
+def _pos(k):
+    return lambda r: k in (r.get("lv_pos") or "")
+
+
+def _room(lo, hi):
+    return lambda r: r.get("lv_up") is not None and lo <= r["lv_up"] < hi
+
+
+def _rr(lo, hi):
+    return lambda r: r.get("lv_rr") is not None and lo <= r["lv_rr"] < hi
+
+
 def _rerise(lo, hi):
     return lambda r: "최근급등재상승" in (r.get("tags") or "") and lo <= (r.get("time") or "") < hi
 
@@ -843,7 +860,14 @@ TAG_CATS = [("테마동반", _has("테마동반")), ("급락반등", _has("급�
             ("이력없음·상승중", _fresh_rise), ("하락중반등", _has("하락중반등")),
             ("전일급등", _has("전일급등")), ("전일급등 아님", lambda r: "전일급등" not in (r.get("tags") or "")),
             ("시장강세", _has("시장강세")), ("시장보통", _mid_market), ("시장약세", _has("시장약세")),
-            ("태그 없음", lambda r: not r.get("tags"))]
+            ("태그 없음", lambda r: not r.get("tags")),
+            # 가격대 (levels.py): 위치 / 위 저항까지 여유 / 손익비 / 조합
+            ("[가격대] 신고가", _pos("신고가")), ("[가격대] 저항앞", _pos("저항앞")), ("[가격대] 지지근처", _pos("지지근처")),
+            ("[가격대] 중간", _pos("중간")),
+            ("[위 여유] 10%↑", _room(10, 1e9)), ("[위 여유] 3~10%", _room(3, 10)), ("[위 여유] 3%↓", _room(-1e9, 3)),
+            ("[손익비] 3배↑", _rr(3, 1e9)), ("[손익비] 1~3배", _rr(1, 3)), ("[손익비] 1배↓", _rr(-1e9, 1)),
+            ("[조합] 위 10%↑ & 지지 3%↓", lambda r: (r.get("lv_up") or 0) >= 10 and r.get("lv_dn") is not None
+             and r["lv_dn"] <= 3)]
 
 
 def write_excel(cfg, con, date, unis: dict, path):
@@ -917,13 +941,16 @@ def write_excel(cfg, con, date, unis: dict, path):
 
     # 신호 성과 (신호 뒤 움직임)
     ws = _sheet(wb, "신호성과", ["그룹", "신호시각", "종목명", "코드", "신호가격", "제안수량", "태그",
-                             "시장 상승비율(%)", "최고 상승(%)", "최고 시각", "최고까지(분)", "최대 하락(%)", "최저 시각", "먼저 온 것",
+                             "시장 상승비율(%)", "위치", "위 저항까지(%)", "위 저항", "아래 지지까지(%)", "아래 지지",
+                             "손익비", "최고 상승(%)", "최고 시각", "최고까지(분)", "최대 하락(%)", "최저 시각", "먼저 온 것",
                              "10분 최고", "10분 최저", "30분 최고", "30분 최저", "60분 최고", "60분 최저"]
                 + [f"{n}(%)" for _, n in strats] + ["데이터"],
-                [16, 8, 16, 9, 11, 9, 34, 12, 11, 9, 11, 11, 9, 11, 9, 9, 9, 9, 9, 9] + [14] * len(strats) + [9])
+                [16, 8, 16, 9, 11, 9, 34, 12, 14, 11, 26, 11, 26, 8, 11, 9, 11, 11, 9, 11, 9, 9, 9, 9, 9, 9]
+                + [14] * len(strats) + [9])
     for r in evals["오늘"]:
         ws.append([label(cfg, r["grp"]), r["time"], r["name"], r["code"], r["entry"], r["qty"], r["tags"],
-                   r.get("breadth"), r.get("up"), r.get("up_time"), r.get("up_min"), r.get("down"), r.get("down_time"), r.get("first"),
+                   r.get("breadth"), r.get("lv_pos"), r.get("lv_up"), r.get("lv_res"), r.get("lv_dn"), r.get("lv_sup"),
+                   r.get("lv_rr"), r.get("up"), r.get("up_time"), r.get("up_min"), r.get("down"), r.get("down_time"), r.get("first"),
                    r.get("up10"), r.get("dn10"), r.get("up30"), r.get("dn30"), r.get("up60"), r.get("dn60")]
                   + [(r["strat"].get(k) or (None,))[0] for k, _ in strats] + [r["source"]])
 
@@ -953,6 +980,10 @@ def write_excel(cfg, con, date, unis: dict, path):
                f"{w.get('tags', {}).get('market_strong_pct', 85.0)}% 이상 / {w.get('tags', {}).get('market_weak_pct', 40.0)}% 이하, "
                "시장보통 = 그 사이. "
                "한 신호가 여러 태그를 가질 수 있음. 승률 = 그 방법으로 팔았을 때 플러스인 비율."])
+    ws.append(["[가격대] = 신호 전날까지 일봉·당일 시가·신호 전 1분봉으로 본 위치. 저항·지지 후보: 20·60일 고점, 최근 급등일(+15%↑) "
+               "고가·종가·시가·몸통 50%, 전일 고가·저가·종가, 20일 이동평균, 당일 시가, 당일 신호 전 고점·저점, 매물대(최근 60일 "
+               "가격대별 거래대금이 몰린 곳), 상한가. 신고가 = 60일 고점 위 / 저항앞 = 위 저항까지 3% 이내 / 지지근처 = 아래 "
+               "지지까지 3% 이내. 손익비 = 위 저항까지 % ÷ 아래 지지까지 %."])
 
     # 신호기록
     ws = _sheet(wb, "신호기록", ["그룹", "시각", "구분", "종목명", "코드", "현재가", "등락률", "5분 대금증가(억)",

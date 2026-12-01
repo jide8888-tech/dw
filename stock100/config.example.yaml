@@ -99,6 +99,16 @@ watch:                    # 장중 5분 감시 (python -m stock100 watch, 키움
     confirm_drop_pct: 1.0    #           -1% 빠지면 바로 손절,
     confirm_trail_pct: 3.0   #           버티면 고점 대비 -3% 추적
   exclude_new_listing: true  # 상장 첫날 종목은 신호 제외
+  levels:                 # 가격대 분석 (저녁 evening / watch --report 때 신호 종목 일봉으로 계산, 표시만)
+    lookback_days: 60     # 최근 60거래일 고점·매물대
+    near_pct: 3.0         # 저항앞 / 지지근처 = 3% 이내
+    surge_pct: 15.0       # 급등일 = 하루 +15% 이상 (최근 20거래일 중 가장 최근)
+    surge_lookback_days: 20
+    profile_bins: 40      # 매물대: 가격 구간 수
+    profile_ratio: 1.5    #         평균의 1.5배 이상 몰린 구간
+    room_big_pct: 10.0    # '위 여유 10%↑' 구분
+    same_price_pct: 0.5   # 신호 가격 ±0.5% 안의 가격대는 '지금 가격'으로 봄
+    price_limit_pct: 30.0 # 상한가 (전일 종가 +30%)
   beep: true              # 매수 신호 때 알림음
   tags:                   # 신호에 붙는 표시 (엑셀 '태그별성과' 시트로 성과 비교)
     theme_window_min: 15  # 테마동반: 최근 15분 안에
