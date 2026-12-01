@@ -128,6 +128,7 @@ def is_etf(name: str) -> bool:
 
 # ------------------------------------------------------------------ 신호 표시: 하락중반등 · 전일급등 · 시장강세/약세
 NEW_TAGS = ("하락중반등", "전일급등", "시장강세", "시장약세")     # 저장된 기록에 다시 계산해 붙이는 표시
+LEADER_TAGS = ("주도주눌림", "최근급등재상승")                    # 최근 급등 이력(②) 종목: 신호 때 하락 중 / 상승 중
 
 
 def market_breadth(df: pd.DataFrame, top_n=100, min_n=20):
@@ -155,6 +156,22 @@ def prev_surge_map(con, cfg, prev_date) -> dict[str, float]:
         (iso(prev_date), int(tg.get("prev_surge_top_n", 100)), float(tg.get("prev_surge_pct", 15.0))))}
 
 
+def leader_tags(pct, is_leader: bool) -> list[str]:
+    """최근 급등 이력(② 거래대금이력) 종목: 신호 때 하락 중이면 주도주눌림, 상승 중이면 최근급등재상승
+    (9일치: 최근급등재상승 117건 종가 플러스 약 26% / 급등 이력 없는 상승 중 101건 약 51%, 특히 12시 이후가 나쁨)"""
+    if not is_leader or pct is None:
+        return []
+    return ["주도주눌림"] if pct < 0 else ["최근급등재상승"]
+
+
+def leaders_on(con, date):
+    """그날 ② 거래대금이력 감시 종목(직접 추가 제외). 그날 ② 기록이 없으면 None (모름)"""
+    rows = con.execute("SELECT code, reason FROM watch_universe WHERE date=? AND grp='history'", (iso(date),)).fetchall()
+    if not rows:
+        return None
+    return {r["code"] for r in rows if r["reason"] != "직접 추가(extra_codes)"}
+
+
 def extra_tags(tg: dict, pct, surge, breadth) -> list[str]:
     """하락중반등 = 신호 때 전일 대비 하락 중 / 전일급등 = 전 거래일 +15%↑ / 시장강세·약세 = 상위 100 중 상승 종목 비율"""
     t = []
@@ -163,7 +180,7 @@ def extra_tags(tg: dict, pct, surge, breadth) -> list[str]:
     if surge is not None:
         t.append(f"전일급등({surge:+.0f}%)")
     if breadth is not None:
-        if breadth >= float(tg.get("market_strong_pct", 70.0)):
+        if breadth >= float(tg.get("market_strong_pct", 85.0)):
             t.append(f"시장강세(상승 {breadth:.0f}%)")
         elif breadth <= float(tg.get("market_weak_pct", 40.0)):
             t.append(f"시장약세(상승 {breadth:.0f}%)")
@@ -186,6 +203,7 @@ def retag(con, cfg, date=None) -> int:
     cond, args = ("WHERE date=?", (iso(date),)) if date else ("", ())
     surge_by: dict = {}
     br_by: dict = {}
+    lead_by: dict = {}
     n = 0
     for table in ("watch_outcomes", "watch_signals2"):
         for r in con.execute(f"SELECT rowid AS rid, * FROM {table} {cond}", args).fetchall():
@@ -204,8 +222,12 @@ def retag(con, cfg, date=None) -> int:
                                 "SELECT pct FROM watch_signals2 WHERE date=? AND grp=? AND time=? AND code=? LIMIT 1",
                                 (d, r["grp"], hm, r["code"]) * 2).fetchone()
                 pct = x["pct"] if x else None
+            if d not in lead_by:
+                lead_by[d] = leaders_on(con, d)
+            leaders = lead_by[d]        # None 이면 그날 ② 기록이 없어 주도주눌림·최근급등재상승은 그대로 둠
             keep = [x for x in (r["tags"] or "").split(",") if x and not x.startswith(NEW_TAGS)
-                    and not (redo_theme and x.startswith("테마동반"))]
+                    and not (redo_theme and x.startswith("테마동반"))
+                    and not (leaders is not None and x.startswith(LEADER_TAGS))]
             if redo_theme:          # 그 시각까지 최근 15분 안의 신호 종목(모든 그룹·주목 포함)으로 다시 계산
                 if (d, hm) not in recent_by:
                     since = (dt.datetime.strptime(hm, "%H:%M") - dt.timedelta(minutes=win)).strftime("%H:%M")
@@ -216,7 +238,8 @@ def retag(con, cfg, date=None) -> int:
                 rec, th = recent_by[(d, hm)]
                 tt = theme_tag(r["code"], rec, th, need, book.size) if r["code"] in rec else None
                 keep = ([tt] if tt else []) + keep
-            tags = ",".join(keep + extra_tags(tg, _f(pct), surge_by[d].get(r["code"]), br))
+            lead = leader_tags(_f(pct), r["code"] in leaders) if leaders is not None else []
+            tags = ",".join(keep + lead + extra_tags(tg, _f(pct), surge_by[d].get(r["code"]), br))
             if tags != (r["tags"] or "") or br != r["breadth"]:
                 con.execute(f"UPDATE {table} SET tags=?, breadth=? WHERE rowid=?", (tags, br, r["rid"]))
                 n += 1
@@ -603,7 +626,7 @@ class Watcher:
     def _tags(self, now, q, br=None) -> dict[str, list[str]]:
         """신호 종목 표시: 테마동반(같은 테마 종목이 최근 15분 안에 함께 신호) / 급락반등(전일 대비 -10% 이하) /
         상대강도(신호 때 전일 대비 +4~+15%: 시장과 상관없이 이미 강한 종목) /
-        약한상승(신호 때 0~+4%) / 주도주눌림(최근 급등 이력 종목이 신호 때 전일 대비 하락 중) /
+        약한상승(신호 때 0~+4%) / 주도주눌림·최근급등재상승(최근 급등 이력 종목이 신호 때 하락 중·상승 중) /
         하락중반등(신호 때 전일 대비 하락 중) / 전일급등(전 거래일 +15%↑) / 시장강세·시장약세(상위 100 중 상승 비율)"""
         leaders = set(getattr(self.feed, "leaders", set()) or set())
         surge = getattr(self.feed, "prev_surge", None) or {}
@@ -635,8 +658,8 @@ class Watcher:
                 t.append("상대강도")
             if float(tg.get("weak_min_pct", 0.0)) <= pct < float(tg.get("weak_max_pct", 4.0)):
                 t.append("약한상승")            # 지수 따라 조금 오르던 종목 — 6일치에서 매일 약했던 구간
-            if pct < 0 and c in leaders:
-                t.append("주도주눌림")          # 최근 급등 이력(②) 종목이 오늘 밀려 있다가 다시 거래대금이 붙음
+            # 최근 급등 이력(②) 종목: 오늘 밀려 있다가 다시 대금이 붙으면 주도주눌림, 상승 중이면 최근급등재상승
+            t += leader_tags(_f(q.at[c, "pct"]), c in leaders)
             # 11-26·27 분석: 전날 크게 오른 종목은 다음 날 실패 / 하락 중 신호는 크게 오름 / 시장 분위기가 결과를 좌우
             t += extra_tags(tg, _f(q.at[c, "pct"]), surge.get(c), br)
             if t:
@@ -803,8 +826,21 @@ def _mid_market(r):
 
 
 # 엑셀 '태그별성과'의 구분 (한 신호가 여러 구분에 들어갈 수 있음)
+def _rerise(lo, hi):
+    return lambda r: "최근급등재상승" in (r.get("tags") or "") and lo <= (r.get("time") or "") < hi
+
+
+def _fresh_rise(r):
+    """급등 이력 없음·상승 중: 최근급등재상승·주도주눌림·하락중반등·급락반등 어느 것도 아닌 신호"""
+    t = r.get("tags") or ""
+    return not any(k in t for k in ("최근급등재상승", "주도주눌림", "하락중반등", "급락반등"))
+
+
 TAG_CATS = [("테마동반", _has("테마동반")), ("급락반등", _has("급락반등")), ("상대강도", _has("상대강도")),
-            ("약한상승", _has("약한상승")), ("주도주눌림", _has("주도주눌림")), ("하락중반등", _has("하락중반등")),
+            ("약한상승", _has("약한상승")), ("주도주눌림", _has("주도주눌림")),
+            ("최근급등재상승", _has("최근급등재상승")), ("최근급등재상승(~10시)", _rerise("", "10:00")),
+            ("최근급등재상승(10~12시)", _rerise("10:00", "12:00")), ("최근급등재상승(12시~)", _rerise("12:00", "99:99")),
+            ("이력없음·상승중", _fresh_rise), ("하락중반등", _has("하락중반등")),
             ("전일급등", _has("전일급등")), ("전일급등 아님", lambda r: "전일급등" not in (r.get("tags") or "")),
             ("시장강세", _has("시장강세")), ("시장보통", _mid_market), ("시장약세", _has("시장약세")),
             ("태그 없음", lambda r: not r.get("tags"))]
@@ -895,7 +931,7 @@ def write_excel(cfg, con, date, unis: dict, path):
     ws = _sheet(wb, "태그별성과", ["그룹", "기간", "구분", "매수 신호", "평균 최고 상승(%)", "평균 최대 하락(%)",
                               "상승 먼저(%)", "최고까지 평균(분)"] + [f"{n}(%)" for _, n in strats]
                 + [f"{n} 승률(%)" for _, n in strats] + ["가장 좋은 방법"],
-                [16, 8, 12, 9, 13, 13, 11, 13] + [14] * len(strats) + [14] * len(strats) + [22])
+                [16, 8, 22, 9, 13, 13, 11, 13] + [14] * len(strats) + [14] * len(strats) + [22])
     for period in ("오늘", "누적"):
         for g in shown:
             og = [r for r in evals[period] if r["grp"] == g]
@@ -908,12 +944,13 @@ def write_excel(cfg, con, date, unis: dict, path):
                f"주목/매수 신호 · 급락반등 = 신호 때 전일 대비 {w.get('tags', {}).get('crash_pct', -10.0)}% 이하 · "
                f"상대강도 = 신호 때 전일 대비 +{w.get('tags', {}).get('rs_min_pct', 4.0)}~+{w.get('tags', {}).get('rs_max_pct', 15.0)}% · "
                f"약한상승 = 신호 때 +{w.get('tags', {}).get('weak_min_pct', 0.0)}~+{w.get('tags', {}).get('weak_max_pct', 4.0)}% 미만 · "
-               "주도주눌림 = 최근 급등 이력(② 거래대금이력) 종목이 신호 때 전일 대비 하락 중 · "
+               "주도주눌림 / 최근급등재상승 = 최근 급등 이력(② 거래대금이력) 종목이 신호 때 전일 대비 하락 중 / 상승 중 · "
+               "이력없음·상승중 = 그 밖의 상승 중 신호 · "
                "하락중반등 = 신호 때 전일 대비 하락 중인 모든 종목 · "
                f"전일급등 = 전 거래일 거래대금 {w.get('tags', {}).get('prev_surge_top_n', 100)}위 안에서 "
                f"+{w.get('tags', {}).get('prev_surge_pct', 15.0)}% 이상 오른 종목 (전일급등 아님 = 그 밖의 전부) · "
                f"시장강세 / 시장약세 = 신호 시각 거래대금 상위 100(ETF 제외) 중 오르는 종목이 "
-               f"{w.get('tags', {}).get('market_strong_pct', 70.0)}% 이상 / {w.get('tags', {}).get('market_weak_pct', 40.0)}% 이하, "
+               f"{w.get('tags', {}).get('market_strong_pct', 85.0)}% 이상 / {w.get('tags', {}).get('market_weak_pct', 40.0)}% 이하, "
                "시장보통 = 그 사이. "
                "한 신호가 여러 태그를 가질 수 있음. 승률 = 그 방법으로 팔았을 때 플러스인 비율."])
 
