@@ -923,3 +923,56 @@ def test_recent_surge_rerise_retag_and_strong_market_85(tmp_path, monkeypatch):
     assert cats["최근급등재상승"] == 2 and cats["최근급등재상승(~10시)"] == 1 and cats["최근급등재상승(12시~)"] == 1
     assert cats["최근급등재상승(10~12시)"] == 0 and cats["이력없음·상승중"] == 2 and cats["주도주눌림"] == 1
     assert cats["시장강세"] == 4 and cats["시장보통"] == 1
+
+
+def test_price_levels_resistance_support_and_excel(tmp_path, monkeypatch):
+    """가격대 분석: 신호 전 정보만으로 위 저항·아래 지지·손익비·위치(신고가/저항앞/지지근처), 일봉 받기, 엑셀 구분"""
+    import openpyxl
+    import pandas as pd
+    from stock100 import levels, watch
+    cfg, con = _watch_env(tmp_path, monkeypatch)
+    days = list(pd.bdate_range(end="2026-11-30", periods=40))
+    flat = [(10000, 10100, 9900, 10000, 100_000)] * 37
+    a_bars = flat + [(10000, 12500, 9950, 12000, 1_000_000),       # 급등일 +20%
+                     (12000, 12200, 11300, 11500, 400_000), (11500, 11800, 11200, 11400, 300_000)]   # 쉬는 이틀
+    data = {"A": dict(zip(days, a_bars)) | {pd.Timestamp("2026-12-01"): (11450, 13000, 11300, 12800, 900_000)},
+            "B": dict(zip(days, flat + flat[:3])) | {pd.Timestamp("2026-12-01"): (10050, 10900, 10000, 10800, 500_000)}}
+
+    class Src:
+        calls = []
+
+        def ohlcv(self, code, start, end):
+            self.calls.append(code)
+            rows = [(d, *v) for d, v in data[code].items() if pd.Timestamp(start) <= d <= pd.Timestamp(end)]
+            return pd.DataFrame(rows, columns=["date", "open", "high", "low", "close", "volume"]).set_index("date")
+
+    for code, name, px in (("A", "에이", 11600), ("B", "비", 10500)):
+        con.execute("INSERT INTO watch_outcomes (date, grp, time, code, name, entry, qty, rmax, tags) "
+                    "VALUES ('2026-12-01','live','09:10',?,?,?,10,0,'')", (code, name, px))
+    for t, h, lo in (("09:00", 11650, 11420), ("09:05", 11600, 11450), ("09:15", 13000, 11600)):   # 09:15 는 신호 뒤
+        con.execute("INSERT INTO minute_bars VALUES ('2026-12-01','A',?,?,?,?,?,0)", (t, lo, h, lo, h))
+    con.commit()
+    src = Src()
+    assert levels.fetch_daily(con, src, cfg, quiet=True) == 2
+    assert levels.fetch_daily(con, src, cfg, quiet=True) == 0 and len(src.calls) == 2      # 이미 받은 일봉은 다시 안 받음
+    assert levels.fill(con, cfg) == 2
+    a = dict(con.execute("SELECT * FROM watch_outcomes WHERE code='A'").fetchone())
+    assert a["lv_res"] == "전일 고가 11,800" and a["lv_up"] == 1.72                  # 신호 뒤 13,000 고점은 안 씀
+    assert a["lv_sup"].startswith("당일 시가·당일 신호 전 저점·전일 종가") and a["lv_dn"] == 1.29
+    assert a["lv_pos"] == "저항앞,지지근처" and a["lv_rr"] == 1.33
+    b = dict(con.execute("SELECT * FROM watch_outcomes WHERE code='B'").fetchone())
+    assert b["lv_pos"] == "신고가" and b["lv_res"] == "상한가 13,000" and b["lv_up"] == 23.81
+    assert b["lv_sup"].startswith("20일 고점") and b["lv_dn"] == 3.81 and b["lv_rr"] == 6.25
+    assert any(abs(v - 10000) < 300 for v in levels.profile_levels(
+        [dict(zip(("open", "high", "low", "close", "volume"), v)) for v in a_bars]))   # 오래 머문 1만원대 = 매물대
+
+    p = watch.write_excel(cfg, con, dt.date(2026, 12, 1), {"live": pd.DataFrame(columns=watch.UNI_COLS)},
+                          tmp_path / "w.xlsx")
+    wb = openpyxl.load_workbook(p)
+    head = [c.value for c in wb["신호성과"][1]]
+    assert head[8:14] == ["위치", "위 저항까지(%)", "위 저항", "아래 지지까지(%)", "아래 지지", "손익비"]
+    cats = {x[2]: x[3] for x in wb["태그별성과"].iter_rows(min_row=2, values_only=True)
+            if x and x[0] == "①거래대금상위" and x[1] == "오늘"}
+    assert cats["[가격대] 신고가"] == 1 and cats["[가격대] 저항앞"] == 1 and cats["[가격대] 지지근처"] == 1
+    assert cats["[위 여유] 10%↑"] == 1 and cats["[위 여유] 3%↓"] == 1
+    assert cats["[손익비] 3배↑"] == 1 and cats["[손익비] 1~3배"] == 1 and cats["[조합] 위 10%↑ & 지지 3%↓"] == 0
