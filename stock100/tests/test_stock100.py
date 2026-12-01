@@ -563,9 +563,11 @@ def test_watch_tags_and_etf_signal_exclusion(tmp_path, monkeypatch):
     p = watch.write_excel(cfg, con, dt.date(2026, 11, 18), {"live": w.uni}, tmp_path / "w.xlsx")
     import openpyxl
     rows = list(openpyxl.load_workbook(p)["태그별성과"].iter_rows(min_row=2, max_row=7, values_only=True))
-    rows = list(openpyxl.load_workbook(p)["태그별성과"].iter_rows(min_row=2, max_row=13, values_only=True))
-    assert [x[2] for x in rows] == ["테마동반", "급락반등", "상대강도", "약한상승", "주도주눌림", "하락중반등",
-                                    "전일급등", "전일급등 아님", "시장강세", "시장보통", "시장약세", "태그 없음"]
+    rows = list(openpyxl.load_workbook(p)["태그별성과"].iter_rows(min_row=2, max_row=18, values_only=True))
+    assert [x[2] for x in rows] == ["테마동반", "급락반등", "상대강도", "약한상승", "주도주눌림", "최근급등재상승",
+                                    "최근급등재상승(~10시)", "최근급등재상승(10~12시)", "최근급등재상승(12시~)",
+                                    "이력없음·상승중", "하락중반등", "전일급등", "전일급등 아님", "시장강세", "시장보통",
+                                    "시장약세", "태그 없음"]
     assert rows[0][3] == 1   # 매수는 로보티즈 1건
 
 
@@ -749,7 +751,7 @@ def test_watch_weak_rise_and_leader_pullback_tags(tmp_path, monkeypatch):
             return {}
 
     tf = watch.TickFeed(Feed(), live_n=8, con=con, cfg=cfg)
-    tf.leaders = {"L"}                                  # 최근 급등 이력(②) 종목
+    tf.leaders = {"L", "W"}                             # 최근 급등 이력(②) 종목
     w = watch.Watcher(cfg, con, tf, pd.DataFrame(columns=watch.UNI_COLS), dt.date(2026, 11, 25), "live")
     t0 = dt.datetime(2026, 11, 25, 9, 30)
     for k in range(2):
@@ -760,6 +762,8 @@ def test_watch_weak_rise_and_leader_pullback_tags(tmp_path, monkeypatch):
     assert "주도주눌림" in by["L"]["tags"]                # 최근 급등 이력 + -3.1%
     assert "주도주눌림" not in (by["D"]["tags"] or "")     # 하락 중이지만 급등 이력 없음
     assert "약한상승" not in (by["L"]["tags"] or "")
+    assert "최근급등재상승" in by["W"]["tags"] and "최근급등재상승" not in (by["L"]["tags"] or "")   # 이력 + 상승 중
+    assert "최근급등재상승" not in (by["D"]["tags"] or "")
 
 
 def test_watch_prev_surge_breadth_and_falling_tags(tmp_path, monkeypatch):
@@ -877,3 +881,45 @@ def test_theme_map_fallback_and_retag_theme(tmp_path, monkeypatch):
     assert "하락중반등" in tag["35686009:25"]
     assert "테마동반" not in tag["00781009:45"]          # 20분 전(09:25) 티엘비·심텍은 15분 밖
     assert watch.retag(con, cfg) == 0                     # 다시 돌려도 그대로
+
+
+def test_recent_surge_rerise_retag_and_strong_market_85(tmp_path, monkeypatch):
+    """11-30·12-01 분석 반영: 최근 급등 이력 종목이 상승 중 신호 = 최근급등재상승 (지난 기록에도, 시간대별 구분),
+    시장강세 기준 85%"""
+    import openpyxl
+    import pandas as pd
+    from stock100 import watch
+    cfg, con = _watch_env(tmp_path, monkeypatch)
+    d = "2026-11-30"
+    con.executemany("INSERT INTO watch_universe VALUES (?,?,?,?,?,?,?)", [
+        (d, "history", "A", "지니언스", None, "2026-11-25 거래대금 17위, +21.5%", "08:50"),
+        (d, "history", "B", "매드업", None, "2026-11-17 거래대금 74위, +16.4%", "08:50"),
+        (d, "history", "C", "미래에셋벤처투자", None, "2026-11-26 거래대금 24위, +22.9%", "08:50"),
+        (d, "history", "X", "직접종목", None, "직접 추가(extra_codes)", "08:50")])
+    sigs = [(d, "09:10", "A", "지니언스", 5.49, "상대강도", 80.0),          # 이력 + 상승 → 최근급등재상승(~10시)
+            (d, "12:45", "B", "매드업", 6.87, "상대강도,주도주눌림", 91.0),   # 잘못 붙은 주도주눌림 → 고쳐짐(12시~)
+            (d, "09:30", "C", "미래에셋벤처투자", -2.68, "", 89.0),          # 이력 + 하락 → 주도주눌림
+            (d, "09:40", "X", "직접종목", 3.0, "약한상승", 89.0),            # 직접 추가는 이력으로 안 봄
+            (d, "09:15", "E", "삼성생명", 8.7, "상대강도", 88.0),            # 이력 없음
+            ("2026-11-10", "10:00", "Z", "옛종목", -1.0, "주도주눌림", None)]  # 그날 ② 기록 없음 → 그대로
+    for dd, t, c, n, pct, tags, br in sigs:
+        con.execute("INSERT INTO watch_signals2 (date, time, grp, code, name, kind, price, pct, tags, breadth) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)", (dd, t, "live", c, n, "매수", 10000, pct, tags, br))
+        con.execute("INSERT INTO watch_outcomes (date, grp, time, code, name, entry, qty, rmax, tags, breadth) "
+                    "VALUES (?,?,?,?,?,10000,10,0,?,?)", (dd, "live", t, c, n, tags, br))
+    con.commit()
+    watch.retag(con, cfg)
+    tag = {r["code"]: r["tags"] for r in con.execute("SELECT code, tags FROM watch_outcomes")}
+    assert tag["A"] == "상대강도,최근급등재상승"                    # 80% → 85% 기준에선 시장강세 아님
+    assert tag["B"] == "상대강도,최근급등재상승,시장강세(상승 91%)"
+    assert tag["C"].startswith("주도주눌림,하락중반등") and "최근급등재상승" not in tag["C"]
+    assert "최근급등재상승" not in tag["X"] and "최근급등재상승" not in tag["E"]
+    assert tag["Z"] == "주도주눌림,하락중반등"
+    assert watch.retag(con, cfg) == 0
+    p = watch.write_excel(cfg, con, dt.date(2026, 11, 30), {"live": pd.DataFrame(columns=watch.UNI_COLS)},
+                          tmp_path / "w.xlsx")
+    cats = {x[2]: x[3] for x in openpyxl.load_workbook(p)["태그별성과"].iter_rows(min_row=2, values_only=True)
+            if x and x[0] == "①거래대금상위" and x[1] == "오늘"}
+    assert cats["최근급등재상승"] == 2 and cats["최근급등재상승(~10시)"] == 1 and cats["최근급등재상승(12시~)"] == 1
+    assert cats["최근급등재상승(10~12시)"] == 0 and cats["이력없음·상승중"] == 2 and cats["주도주눌림"] == 1
+    assert cats["시장강세"] == 4 and cats["시장보통"] == 1
