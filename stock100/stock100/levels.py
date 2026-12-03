@@ -1,11 +1,14 @@
 """신호 가격이 그 종목의 '의미 있는 가격대' 어디에 있었나 — 위 저항까지 여유 / 아래 지지까지 거리 / 손익비.
 
-신호 전에 알 수 있던 정보만 쓴다: 신호 전날까지의 일봉, 그날 시가, 그날 신호 전까지의 1분봉 고점·저점.
-가격대 (신호 가격보다 위면 저항, 아래면 지지 — 돌파한 고점은 지지로 바뀌는 것과 같은 이치):
+신호 전에 알 수 있던 정보만 쓴다: 신호 전날까지의 일봉 (+ 당일 신호 전 1분봉 고점은 '당일 고점까지' 칸에만).
+가격대 = 일봉 기준 (신호 가격보다 위면 저항, 아래면 지지 — 돌파한 고점은 지지로 바뀌는 것과 같은 이치):
   20일·60일 고점, 최근 급등일(+15%↑)의 고가·종가·시가·몸통 50%, 전일 고가·저가·종가, 20일 이동평균,
-  당일 시가, 당일 신호 전 고점·저점, 매물대(최근 60일 가격대별 거래대금이 몰린 곳), 상한가(전일 종가 +30%, 저항만)
+  매물대(최근 60일 가격대별 거래대금이 몰린 곳), 상한가(전일 종가 +30%, 위에 일봉 저항이 없을 때만)
+당일 시가·당일 신호 전 고점·저점은 쓰지 않는다: 신호는 5분 동안 오른 직후라 거의 늘 당일 고점 바로 아래여서
+'저항앞'이 의미 없어졌다 (12-01: 44건 중 19건, 누적 ① 322건 중 196건). 당일 고점까지 거리는 따로 lv_dayhi 로.
 신호 가격 ±0.5% 안의 가격대는 '지금 가격'으로 보고 위·아래 계산에서 뺀다.
-위치 표시: 신고가(60일 고점 위) / 저항앞(위 저항까지 3% 이내) / 지지근처(아래 지지까지 3% 이내)
+위치 표시: 신고가(60일 고점 위, 위 여유 = 상한가까지라 '위 여유' 구분에서는 뺌) / 급등일고가돌파(최근 급등일 고가 위,
+신고가는 아님) / 저항앞(위 저항까지 3% 이내) / 지지근처(아래 지지까지 3% 이내) / 중간
 """
 from __future__ import annotations
 
@@ -13,7 +16,7 @@ import datetime as dt
 
 from .util import iso, to_date
 
-COLS = ("lv_up", "lv_res", "lv_dn", "lv_sup", "lv_rr", "lv_pos")
+COLS = ("lv_up", "lv_res", "lv_dn", "lv_sup", "lv_rr", "lv_pos", "lv_dayhi")
 
 
 def lv_cfg(cfg) -> dict:
@@ -87,7 +90,6 @@ def compute(con, cfg, o) -> dict | None:
         return None
     rows = con.execute("SELECT date, open, high, low, close, volume FROM daily_bars WHERE code=? AND date<=? "
                        "ORDER BY date DESC LIMIT ?", (code, d, x["lookback"] + 1)).fetchall()
-    today = rows[0] if rows and rows[0]["date"] == d else None
     hist = [r for r in rows if r["date"] < d][: x["lookback"]][::-1]          # 오래된 날 → 전날
     if len(hist) < 5:
         return None
@@ -96,25 +98,26 @@ def compute(con, cfg, o) -> dict | None:
     h20 = max(b["high"] for b in hist[-20:])
     h60 = max(b["high"] for b in hist)
     lv += [("20일 고점", h20), (f"{len(hist)}일 고점", h60)]
+    surge_hi = None
     for i in range(len(hist) - 1, max(0, len(hist) - x["surge_days"]) - 1, -1):     # 가장 최근 급등일
         if i and hist[i - 1]["close"] and hist[i]["close"] / hist[i - 1]["close"] - 1 >= x["surge"] / 100:
             s = hist[i]
+            surge_hi = s["high"]
             tag = s["date"][5:]
             lv += [(f"급등일({tag}) 고가", s["high"]), (f"급등일({tag}) 종가", s["close"]),
                    (f"급등일({tag}) 시가", s["open"]), (f"급등일({tag}) 몸통 50%", (s["open"] + s["close"]) / 2)]
             break
     lv += [("전일 고가", prev["high"]), ("전일 저가", prev["low"]), ("전일 종가", prev["close"]),
            ("20일 이동평균", sum(b["close"] for b in hist[-20:]) / len(hist[-20:]))]
-    if today is not None and today["open"]:
-        lv.append(("당일 시가", today["open"]))
-    m = con.execute("SELECT MAX(high), MIN(low) FROM minute_bars WHERE date=? AND code=? AND time<?",
-                    (d, code, o["time"])).fetchone()
-    if m and m[0]:
-        lv += [("당일 신호 전 고점", m[0]), ("당일 신호 전 저점", m[1])]
     lv += [("매물대", v) for v in profile_levels(hist, x["bins"], x["hvn"])]
+    m = con.execute("SELECT MAX(high) FROM minute_bars WHERE date=? AND code=? AND time<?",
+                    (d, code, o["time"])).fetchone()
+    dayhi = round((m[0] / p - 1) * 100, 2) if m and m[0] else None       # 당일 신호 전 고점까지 (참고용)
     ceiling = prev["close"] * (1 + x["limit"] / 100)
     g = x["gap"] / 100
-    above = [(v, n) for n, v in lv if v > p * (1 + g)] + [(ceiling, "상한가")]
+    above = [(v, n) for n, v in lv if v > p * (1 + g)]
+    if not above:
+        above = [(ceiling, "상한가")]
     below = [(v, n) for n, v in lv if 0 < v < p * (1 - g)]
 
     def pick(cands, nearest):
@@ -129,10 +132,12 @@ def compute(con, cfg, o) -> dict | None:
     if below:
         sup_v, sup = pick(below, max)
         dn = round((1 - sup_v / p) * 100, 2)
-    pos = (["신고가"] if p > h60 * (1 + g) else []) + (["저항앞"] if up <= x["near"] else []) + \
-          (["지지근처"] if dn is not None and dn <= x["near"] else [])
+    new_high = p > h60 * (1 + g)
+    broke = surge_hi is not None and not new_high and p > surge_hi * (1 + g)
+    pos = (["신고가"] if new_high else []) + (["급등일고가돌파"] if broke else []) + \
+          (["저항앞"] if up <= x["near"] else []) + (["지지근처"] if dn is not None and dn <= x["near"] else [])
     return {"lv_up": up, "lv_res": res, "lv_dn": dn, "lv_sup": sup,
-            "lv_rr": round(up / dn, 2) if dn else None, "lv_pos": ",".join(pos) or "중간"}
+            "lv_rr": round(up / dn, 2) if dn else None, "lv_pos": ",".join(pos) or "중간", "lv_dayhi": dayhi}
 
 
 def fill(con, cfg) -> int:

@@ -7,7 +7,8 @@
   - 최고 상승률·시각·걸린 시간 / 최대 하락률·시각
   - +tp% 와 -sl% 중 무엇에 먼저 닿았나
   - 10·30·60분 안 최고·최저
-  - 매도 방법별 결과: 고정 익절·손절 / 고점 대비 -3%·-5% 추적 / 절반 익절 + 나머지 추적 / 종가 보유
+  - 매도 방법별 결과: 고정 익절·손절 / 고점 대비 -3%·-5% 추적 / 절반 익절 + 나머지 추적 / 10분 확인 /
+    -3% 손절 + 종가 보유 (손실은 짧게 끊고 수익은 끝까지) / 종가 보유
 같은 봉에서 손절선과 목표가를 모두 건드리면 손절이 먼저라고 본다 (보수적).
 """
 from __future__ import annotations
@@ -35,7 +36,8 @@ def exit_cfg(cfg) -> dict:
             "end": e.get("end_time", "15:20"), "trails": [float(x) for x in e.get("trail_pcts", [3.0, 5.0])],
             "half_tp": float(e.get("half_take_pct", 3.0)), "half_trail": float(e.get("half_trail_pct", 5.0)),
             "cf_min": int(e.get("confirm_min", 10)), "cf_drop": float(e.get("confirm_drop_pct", 1.0)),
-            "cf_trail": float(e.get("confirm_trail_pct", 3.0))}
+            "cf_trail": float(e.get("confirm_trail_pct", 3.0)),
+            "hold_sl": float(e.get("hold_stop_pct", 3.0))}
 
 
 def strategies(cfg) -> list[tuple[str, str]]:
@@ -43,7 +45,8 @@ def strategies(cfg) -> list[tuple[str, str]]:
     out = [("fixed", f"고정 +{x['tp']:g}/-{x['sl']:g}")]
     out += [(f"trail{t:g}", f"고점-{t:g}%") for t in x["trails"]]
     out += [("half", f"절반+{x['half_tp']:g}% 후 고점-{x['half_trail']:g}%"),
-            ("confirm", f"{x['cf_min']}분 -{x['cf_drop']:g}% 확인 후 고점-{x['cf_trail']:g}%"), ("close", "종가 보유")]
+            ("confirm", f"{x['cf_min']}분 -{x['cf_drop']:g}% 확인 후 고점-{x['cf_trail']:g}%"),
+            ("stopclose", f"-{x['hold_sl']:g}% 손절 + 종가 보유"), ("close", "종가 보유")]
     return out
 
 
@@ -130,6 +133,18 @@ def run_strategies(entry, pts, x, exact, rclose=None, signal_time=None) -> dict:
             break
         peak = max(peak, hi)
     out["confirm"] = res or (finish(end_px, f"{x['end']} 정리", pts[-1][0]) if pts else None)
+
+    # -3% 손절 + 종가 보유: 손절선에 닿으면 팔고, 안 닿으면 끝까지 (12-03 같은 날은 크게, 12-02 같은 날은 -3% 로)
+    res = None
+    hsl = entry * (1 - x["hold_sl"] / 100)
+    for t, hi, lo, cl in pts:
+        if lo <= hsl:
+            res = finish(_fill(hsl, cl, exact), "손절", t)
+            break
+    if res is None:
+        res = (rclose, "종가", "15:30") if rclose is not None else \
+            (finish(end_px, f"{x['end']} 가격", pts[-1][0]) if pts else None)
+    out["stopclose"] = res
 
     out["close"] = (rclose, "종가", "15:30") if rclose is not None else \
         (finish(end_px, f"{x['end']} 가격", pts[-1][0]) if pts else None)

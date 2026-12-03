@@ -91,6 +91,10 @@ CREATE TABLE IF NOT EXISTS daily_bars (         -- 매수 신호 종목의 일�
     code TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL, volume INTEGER,
     PRIMARY KEY (code, date)
 );
+CREATE TABLE IF NOT EXISTS market_tick (        -- 5분마다 시장 흐름: 거래대금 상위 100 상승비율, 코스피·코스닥 지수
+    date TEXT, time TEXT, breadth REAL, kospi REAL, kospi_pct REAL, kosdaq REAL, kosdaq_pct REAL,
+    PRIMARY KEY (date, time)
+);
 CREATE TABLE IF NOT EXISTS daily_fetch (        -- 일봉을 어느 기간까지 받아 두었나 (상장 직후처럼 일봉이 짧아도 다시 안 받게)
     code TEXT PRIMARY KEY, start TEXT, end TEXT
 );
@@ -117,7 +121,8 @@ def connect(path: Path) -> sqlite3.Connection:
                        # 가격대: 위 저항까지 % / 위 저항 / 아래 지지까지 % / 아래 지지 / 손익비 / 위치
                        ("watch_outcomes", "lv_up REAL"), ("watch_outcomes", "lv_res TEXT"),
                        ("watch_outcomes", "lv_dn REAL"), ("watch_outcomes", "lv_sup TEXT"),
-                       ("watch_outcomes", "lv_rr REAL"), ("watch_outcomes", "lv_pos TEXT")):
+                       ("watch_outcomes", "lv_rr REAL"), ("watch_outcomes", "lv_pos TEXT"),
+                       ("watch_outcomes", "lv_dayhi REAL")):        # 당일 신호 전 고점까지 %
         if col.split()[0] not in {r[1] for r in con.execute(f"PRAGMA table_info({table})")}:
             con.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
     return con
