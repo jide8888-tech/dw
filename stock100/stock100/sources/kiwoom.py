@@ -132,6 +132,26 @@ class KiwoomClient:
         return rows
 
 
+    def call_one(self, path: str, api_id: str, body: dict) -> dict:
+        """연속조회 없는 단건 조회 — 응답 전체(dict)를 돌려준다 (목록이 아닌 값이 필요한 조회용)"""
+        for _ in range(3):
+            wait = self.min_interval - (time.time() - self._last)
+            if wait > 0:
+                time.sleep(wait)
+            headers = {"Content-Type": "application/json;charset=UTF-8", "api-id": api_id,
+                       "authorization": f"Bearer {self.token()}", "cont-yn": "N", "next-key": ""}
+            r = self.s.post(f"{self.base}{path}", headers=headers, json=body, timeout=20)
+            self._last = time.time()
+            if r.status_code == 429:
+                time.sleep(1.5)
+                continue
+            data = r.json() if r.content else {}
+            if r.status_code != 200 or data.get("return_code", 0) not in (0, "0"):
+                raise KiwoomError(f"{api_id} 실패 (HTTP {r.status_code}): {data.get('return_msg') or r.text[:200]}")
+            return data
+        raise KiwoomError(f"{api_id} 실패: 요청이 너무 많습니다 (429)")
+
+
 class KiwoomSource(BaseSource):
     name = "kiwoom"
 
@@ -328,6 +348,23 @@ class KiwoomSource(BaseSource):
                 print(f"[warn] 테마 구성 종목 실패 {nm}: {str(e)[:80]}")
             if progress:
                 progress(i, len(groups))
+        return out
+
+    def index_quotes(self) -> dict[str, tuple[float, float | None]]:
+        """코스피·코스닥 종합지수 {이름: (지수, 전일 대비 %)} (ka20001 업종현재가, 코스피 0/001 · 코스닥 1/101)"""
+        out = {}
+        for name, mk, cd in (("KOSPI", "0", "001"), ("KOSDAQ", "1", "101")):
+            d = self.c.call_one("/api/dostk/sect", "ka20001", {"mrkt_tp": mk, "inds_cd": cd})
+            price = abs(_num(d.get("cur_prc")) or 0)
+            pct = _num(d.get("flu_rt"))
+            if pct is None:            # 등락률 칸이 없으면 전일 대비로 계산 (부호: pred_pre, 또는 4·5 = 하한·하락)
+                diff = _num(d.get("pred_pre"))
+                if diff is not None and price:
+                    if str(d.get("pred_pre_sig") or "") in ("4", "5") and diff > 0:
+                        diff = -diff
+                    pct = round(diff / (price - diff) * 100, 2) if price != diff else None
+            if price:
+                out[name] = (price, pct)
         return out
 
     def market_rank(self, n: int = 300) -> dict[str, int]:
