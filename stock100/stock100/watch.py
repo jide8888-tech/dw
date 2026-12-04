@@ -26,7 +26,7 @@ import pandas as pd
 
 from .util import iso, to_date
 
-GROUPS = ["live", "expected", "history"]
+GROUPS = ["live", "expected", "history", "alley"]     # alley = ④ 길목 감시 (alley.py)
 UNI_COLS = ["code", "name", "rank", "reason"]
 
 
@@ -774,23 +774,27 @@ class Watcher:
         return list(self.bought)
 
     def _outcomes(self, now, prices: pd.Series, final: bool):
-        """매수 신호 이후 30분·1시간·종가 수익률, 최고 수익률 갱신"""
-        for o in self.con.execute("SELECT * FROM watch_outcomes WHERE date=? AND grp=?", (self.date, self.grp)).fetchall():
-            px = prices.get(o["code"])
-            if px is None or not o["entry"]:
-                continue
-            ret = round((px / o["entry"] - 1) * 100, 2)
-            st = _at(self.date, o["time"])
-            upd = {"rmax": max(o["rmax"] or 0.0, ret)}
-            if o["r30"] is None and now >= st + dt.timedelta(minutes=30):
-                upd["r30"] = ret
-            if o["r60"] is None and now >= st + dt.timedelta(minutes=60):
-                upd["r60"] = ret
-            if final:
-                upd["rclose"] = ret
-            sets = ", ".join(f"{k}=?" for k in upd)
-            self.con.execute(f"UPDATE watch_outcomes SET {sets} WHERE date=? AND grp=? AND time=? AND code=?",
-                             (*upd.values(), self.date, self.grp, o["time"], o["code"]))
+        update_outcomes(self.con, self.date, self.grp, now, prices, final)
+
+
+def update_outcomes(con, date, grp, now, prices: pd.Series, final: bool):
+    """매수 신호 이후 30분·1시간·종가 수익률, 최고 수익률 갱신 (①② Watcher, ④ 길목 공통)"""
+    for o in con.execute("SELECT * FROM watch_outcomes WHERE date=? AND grp=?", (date, grp)).fetchall():
+        px = prices.get(o["code"])
+        if px is None or not o["entry"]:
+            continue
+        ret = round((px / o["entry"] - 1) * 100, 2)
+        st = _at(date, o["time"])
+        upd = {"rmax": max(o["rmax"] or 0.0, ret)}
+        if o["r30"] is None and now >= st + dt.timedelta(minutes=30):
+            upd["r30"] = ret
+        if o["r60"] is None and now >= st + dt.timedelta(minutes=60):
+            upd["r60"] = ret
+        if final:
+            upd["rclose"] = ret
+        sets = ", ".join(f"{k}=?" for k in upd)
+        con.execute(f"UPDATE watch_outcomes SET {sets} WHERE date=? AND grp=? AND time=? AND code=?",
+                    (*upd.values(), date, grp, o["time"], o["code"]))
 
 
 def fill_close(con, src, date) -> int:
@@ -813,6 +817,9 @@ def fill_close(con, src, date) -> int:
 
 # ------------------------------------------------------------------ 출력
 def print_tick(cfg, res):
+    if res.get("alley"):
+        from .alley import print_tick as _alley_print
+        return _alley_print(cfg, res)
     w = cfg["watch"]
     rows = res["rows"]
     n_red = int(rows["red"].sum()) if len(rows) else 0
@@ -1011,6 +1018,8 @@ def write_excel(cfg, con, date, unis: dict, path):
     # 하루 2번 매매 시뮬레이션 (누적 전체 날짜)
     from .sim import write_sheet as _sim_sheet
     _sim_sheet(wb, cfg, con, evals["누적"], _sheet)
+    from .alley import write_sheet as _alley_sheet      # ④ 길목: 단골 종목·길목 가격·오늘 상태
+    _alley_sheet(wb, cfg, con, date, _sheet)
 
     # 그룹별 실시간
     for g in GROUPS:
@@ -1316,7 +1325,25 @@ def run(app, once=False, demo=False, list_only=False, clock=None, sleep=_time.sl
         print(f"[감시] 전일({iso(prev[-1])}) 거래대금 {tg.get('prev_surge_top_n', 100)}위 안 "
               f"+{tg.get('prev_surge_pct', 15.0):g}%↑ {len(tf.prev_surge)}종목 → 신호에 '전일급등' 표시")
     watchers = {g: Watcher(cfg, con, tf, u, today, g, now=clock()) for g, u in unis.items()}
-    fixed = sorted({c for g, u in unis.items() if g != "live" for c in u["code"]})
+    alley = None
+    if "alley" in groups:             # ④ 길목 감시: 단골 종목이 자주 드나든 지지 가격대에서 기다림
+        from . import alley as _alley
+        try:
+            back = lookback_dates(src, today, _alley.acfg(cfg)["lookback"])
+            since = back[0] if back else today - dt.timedelta(days=30)
+        except Exception:
+            since = today - dt.timedelta(days=30)
+        lead = {c: n for c, n, r in zip(hu["code"], hu["name"], hu["reason"])
+                if r != "직접 추가(extra_codes)"} if hu is not None and len(hu) else {}
+        alley = _alley.build(cfg, con, src, tf, today, since, lead)
+        if alley is not None and alley.codes:
+            save_universe(con, today, "alley", alley.uni, now.strftime("%H:%M"))
+        else:
+            alley = None
+    fixed = sorted({c for g, u in unis.items() if g != "live" for c in u["code"]} | set(alley.codes if alley else []))
+
+    def unis_now():
+        return {**{g: wt.uni for g, wt in watchers.items()}, **({"alley": alley.uni} if alley else {})}
     path = cfg.sub("watch") / f"{iso(today)}_실시간감시.xlsx"
     step = dt.timedelta(minutes=w["interval_min"])
 
@@ -1324,6 +1351,8 @@ def run(app, once=False, demo=False, list_only=False, clock=None, sleep=_time.sl
         extra = watchers["live"].bought_codes() if "live" in watchers else []
         tf.begin(fixed + extra, now=t)
         results = [wt.tick(t, final=final) for wt in watchers.values()]
+        if alley is not None:
+            results.append(alley.tick(t, final=final))
         return results
 
     if demo:
@@ -1333,7 +1362,7 @@ def run(app, once=False, demo=False, list_only=False, clock=None, sleep=_time.sl
                 if res["signals"]:
                     print_tick(cfg, res)
             t += step
-        print(f"  → {write_excel(cfg, con, today, {g: wt.uni for g, wt in watchers.items()}, path)}")
+        print(f"  → {write_excel(cfg, con, today, unis_now(), path)}")
         return unis
 
     first = True
@@ -1361,7 +1390,7 @@ def run(app, once=False, demo=False, list_only=False, clock=None, sleep=_time.sl
                 print_tick(cfg, res)
             if w.get("beep") and any(s["kind"] == "매수" for res in results for s in res["signals"]):
                 beep()
-            write_excel(cfg, con, today, {g: wt.uni for g, wt in watchers.items()}, path)
+            write_excel(cfg, con, today, unis_now(), path)
         except Exception as ex:
             print(f"[warn] {now:%H:%M} 감시 실패: {ex.__class__.__name__}: {str(ex)[:200]}")
         if once:

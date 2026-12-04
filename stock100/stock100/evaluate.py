@@ -46,7 +46,7 @@ def strategies(cfg) -> list[tuple[str, str]]:
     out += [(f"trail{t:g}", f"고점-{t:g}%") for t in x["trails"]]
     out += [("half", f"절반+{x['half_tp']:g}% 후 고점-{x['half_trail']:g}%"),
             ("confirm", f"{x['cf_min']}분 -{x['cf_drop']:g}% 확인 후 고점-{x['cf_trail']:g}%"),
-            ("stopclose", f"-{x['hold_sl']:g}% 손절 + 종가 보유"), ("close", "종가 보유")]
+            ("stopclose", f"-{x['hold_sl']:g}% 손절 + 종가 보유"), ("alley", "길목 손절·목표"), ("close", "종가 보유")]
     return out
 
 
@@ -66,7 +66,7 @@ def _fill(level, close, exact):
     return level if exact else close
 
 
-def run_strategies(entry, pts, x, exact, rclose=None, signal_time=None) -> dict:
+def run_strategies(entry, pts, x, exact, rclose=None, signal_time=None, stop_px=None, target_px=None) -> dict:
     out = {}
     end_px = pts[-1][3] if pts else None
 
@@ -146,6 +146,22 @@ def run_strategies(entry, pts, x, exact, rclose=None, signal_time=None) -> dict:
             (finish(end_px, f"{x['end']} 가격", pts[-1][0]) if pts else None)
     out["stopclose"] = res
 
+    # ④ 길목 손절·목표: 길목 -2% 손절가, 위쪽 일봉 저항 목표가 (같은 봉이면 손절 먼저), 둘 다 아니면 종가
+    out["alley"] = None
+    if stop_px:
+        res = None
+        for t, hi, lo, cl in pts:
+            if lo <= stop_px:
+                res = finish(_fill(stop_px, cl, exact), "길목 손절", t)
+                break
+            if target_px and hi >= target_px:
+                res = finish(_fill(target_px, cl, exact), "목표 도달", t)
+                break
+        if res is None:
+            res = (rclose, "종가", "15:30") if rclose is not None else \
+                (finish(end_px, f"{x['end']} 가격", pts[-1][0]) if pts else None)
+        out["alley"] = res
+
     out["close"] = (rclose, "종가", "15:30") if rclose is not None else \
         (finish(end_px, f"{x['end']} 가격", pts[-1][0]) if pts else None)
     return out
@@ -184,7 +200,10 @@ def evaluate(con, cfg, date=None) -> list[dict]:
                 win = [p for p in pts if _mins(o["time"], p[0]) <= w]
                 r[f"up{w}"] = _pct(max(p[1] for p in win), e) if win else None
                 r[f"dn{w}"] = _pct(min(p[2] for p in win), e) if win else None
-        r["strat"] = run_strategies(e, pts, x, exact=(src == "1분봉"), rclose=o["rclose"], signal_time=o["time"])
+        keys = o.keys()
+        r["strat"] = run_strategies(e, pts, x, exact=(src == "1분봉"), rclose=o["rclose"], signal_time=o["time"],
+                                    stop_px=o["alley_stop"] if "alley_stop" in keys else None,
+                                    target_px=o["alley_target"] if "alley_target" in keys else None)
         rows.append(r)
     return rows
 

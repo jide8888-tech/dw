@@ -72,6 +72,24 @@ watch:                    # 장중 5분 감시 (python -m stock100 watch, 키움
       min_qty: 1000       # 예상체결량 1천 주 이상 (장전엔 거래가 적어 1만 주는 너무 엄격)
       min_price: 1000     # 1천 원 미만 동전주 제외
       exclude_pref_spac: true          # 우선주·스팩 제외 (ETF·ETN 은 항상 제외)
+    alley:                # ④ 길목 감시: 단골 종목이 자주 드나든 지지 가격대에서 기다림 (TJR2세: 아는 가격대에서만)
+      enabled: true
+      label: ④길목
+      lookback_days: 20   # 단골 = 최근 20거래일에
+      min_signal_days: 3  #        매수 신호가 3일 이상 난 종목
+      include_history: true  # + ② 최근 급등 이력 종목
+      max_stocks: 20
+      level_days: 60      # 길목 = 최근 60거래일 일봉에서
+      min_touches: 3      #        저가가 3번 이상 닿고 버틴 가격 (+ 매물대, 급등일 시가·몸통 50%)
+      band_pct: 1.0       #        같은 가격대로 볼 폭
+      zone_pct: 1.0       # 🟡 도착 = 위에서 내려와 길목 ±1% 안
+      break_pct: 1.5      # ⚪ 이탈 = 길목 -1.5% 아래
+      bounce_pct: 0.5     # 🟢 매수 후보 = 도착 뒤 최저가보다 +0.5% 올라오고
+      min_value_eok: 1.0  #              5분 거래대금 1억↑ 이면서 직전 5분보다 많음
+      stop_below_pct: 2.0 #   손절 = 길목 -2%
+      min_room_pct: 1.5   #   진입가와 손절 사이가 1.5% 미만이면 내지 않음
+      first_entry: "09:10"   # 매수 후보는 09:10 ~ 14:30 에만
+      last_entry: "14:30"
     history:              # ② 최근 거래대금 상위 + 급등 이력
       enabled: true
       lookback_days: 10   # 최근 10거래일

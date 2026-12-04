@@ -308,7 +308,7 @@ def test_watch_premarket_timing(tmp_path, monkeypatch):
     times = [r[0] for r in app.con.execute("SELECT DISTINCT time FROM watch_ticks2 ORDER BY time")]
     assert times[0] == "09:00" and times[-1] == "15:30" and len(times) == 79
     grps = {r[0] for r in app.con.execute("SELECT DISTINCT grp FROM watch_ticks2")}
-    assert grps == {"live", "expected", "history"}
+    assert {"live", "expected", "history"} <= grps          # (+ ④ 길목: 데모 ② 급등 이력 종목에 길목이 있으면)
 
 
 def test_watch_midday_start_aligns_to_grid(tmp_path, monkeypatch):
@@ -1134,3 +1134,96 @@ def test_two_trades_a_day_simulation(tmp_path, monkeypatch):
     assert (a["trades"], a["sum"], a["days"], a["all_days"], a["worst"]) == (3, -1.0, 2, 2, -3.0)
     assert (c["trades"], c["sum"], c["won"], c["win"]) == (2, 9.0, 180_000, 100.0)   # 1회 200만원 × 9%
     assert (a["first"], a["second"]) == (1.0, -3.0)                               # 앞 절반 날 / 뒤 절반 날
+
+
+def test_alley_watch_levels_events_and_results(tmp_path, monkeypatch):
+    """④ 길목: 단골 종목 고르기 → 일봉으로 길목(여러 번 받친 저가·매물대·급등일) → 도착·매수 후보·이탈,
+    09:10~14:30 만, 다시 켜도 이어짐, '길목 손절·목표' 매도, 시뮬레이션 규칙 D, 엑셀 '길목' 시트"""
+    import openpyxl
+    import pandas as pd
+    from stock100 import alley, evaluate, levels, sim, watch
+    from stock100.util import iso
+    cfg, con = _watch_env(tmp_path, monkeypatch)
+    today = dt.date(2026, 12, 7)
+    # 단골: 11월 말~12월 초 매수 신호 3일 이상인 A, B, C / 2일뿐인 D 는 제외 / ② 급등 이력 E 는 포함
+    for code, name, days_ in (("A", "에이", 4), ("B", "비", 3), ("C", "씨", 3), ("D", "디", 2)):
+        for i in range(days_):
+            con.execute("INSERT INTO watch_signals2 (date, time, grp, code, name, kind, price) VALUES (?,?,?,?,?,?,?)",
+                        (f"2026-12-0{i + 1}", "09:30", "live", code, name, "매수", 10000))
+    con.commit()
+    reg = alley.regulars(con, cfg, today, dt.date(2026, 11, 20), {"E": "이"})
+    assert [s["code"] for s in reg] == ["A", "B", "C", "E"] and reg[-1]["why"] == "② 최근 급등 이력"
+
+    # 길목: 1만원에서 저가가 4번 받침 (종가는 위) → '저점 4번 지지 10,000'
+    days = list(pd.bdate_range(end="2026-12-04", periods=40))
+    bars = []
+    for i, d in enumerate(days):
+        low = 10000 if i in (5, 15, 25, 35) else 10400 + (i % 3) * 50
+        bars.append((d, low + 300, low + 900, low, low + 500, 100_000))
+
+    class Src:
+        def ohlcv(self, code, start, end):
+            rows = [b for b in bars if pd.Timestamp(start) <= b[0] <= pd.Timestamp(end)]
+            return pd.DataFrame(rows, columns=["date", "open", "high", "low", "close", "volume"]).set_index("date")
+
+    assert levels.fetch_codes(con, Src(), cfg, ["A"], dt.date(2026, 12, 6)) == 1
+    hist = levels.history(con, "A", today, 60)
+    lv = levels.alley_levels(hist, cfg)
+    assert {"price": 10000, "kind": "저점 4번 지지", "touches": 4} in lv
+    assert [x["price"] for x in lv] == sorted((x["price"] for x in lv), reverse=True)   # 위(가까운 길목)부터
+
+    # 장중: A = 10,600 → 10,080 도착 → 10,020 저점 → 10,120 반등 + 대금 증가 = 매수 후보
+    #       B = 21,000 → 20,100 도착 → 19,600 (-2%) 이탈 / C = 14:35 에 반등해도 매수 안 함
+    lv_by = {"A": [{"price": 10000, "kind": "저점 4번 지지", "touches": 4}],
+             "B": [{"price": 20000, "kind": "매물대", "touches": 1}],
+             "C": [{"price": 5000, "kind": "저점 3번 지지", "touches": 3}]}
+    res_by = {"A": [9800.0, 10500.0, 11200.0], "B": [], "C": []}
+    ticks = {"09:15": {"A": (10600, 1e9), "B": (21000, 1e9), "C": (5300, 1e9)},
+             "09:20": {"A": (10080, 1.5e9), "B": (20100, 1.5e9), "C": (5300, 1.1e9)},
+             "09:25": {"A": (10020, 1.7e9), "B": (19600, 1.7e9), "C": (5300, 1.2e9)},
+             "09:30": {"A": (10120, 2.2e9), "B": (20100, 2.2e9), "C": (5300, 1.3e9)},
+             "14:30": {"A": (10200, 3e9), "B": (20100, 3e9), "C": (5040, 1.4e9)},
+             "14:35": {"A": (10200, 3.1e9), "B": (20100, 3.1e9), "C": (5100, 2.0e9)}}
+
+    class Feed:
+        cur = {}
+
+        def quotes(self, codes):
+            return pd.DataFrame([{"code": c, "name": c, "price": p, "pct": 1.0, "value": v, "strength": None}
+                                 for c, (p, v) in self.cur.items() if c in codes])
+
+    feed = Feed()
+    stocks = [{"code": c, "name": n, "days": 3, "why": "최근 매수 신호 3일"} for c, n in (("A", "에이"), ("B", "비"), ("C", "씨"))]
+    aw = alley.AlleyWatcher(cfg, con, feed, stocks, lv_by, res_by, today)
+    events = []
+    for hm, cur in ticks.items():
+        if hm == "09:30":      # 중간에 껐다 켜도 도착·저점 상태를 이어받음
+            aw = alley.AlleyWatcher(cfg, con, feed, stocks, lv_by, res_by, today)
+        feed.cur = cur
+        r = aw.tick(dt.datetime.combine(today, dt.time(int(hm[:2]), int(hm[3:]))))
+        events += [(hm, s["code"], s["kind"]) for s in r["signals"]]
+    assert events == [("09:20", "A", "주목"), ("09:20", "B", "주목"), ("09:25", "B", "이탈"), ("09:30", "A", "매수"),
+                      ("14:30", "C", "주목")]                         # C 는 14:35 반등이지만 14:30 이후라 매수 없음
+    o = dict(con.execute("SELECT * FROM watch_outcomes WHERE grp='alley'").fetchone())
+    assert (o["code"], o["entry"], o["alley_level"], o["alley_stop"], o["alley_target"]) == ("A", 10120, 10000, 9800.0, 10500.0)
+    assert o["tags"] == "길목 10,000(저점 4번 지지)"
+
+    # 매도: 목표가(가장 가까운 위 저항 10,500) 에 먼저 닿으면 목표 도달
+    for t, h, lo, c in (("09:31", 10300, 10050, 10250), ("10:40", 11250, 10900, 11100)):
+        con.execute("INSERT INTO minute_bars VALUES (?,?,?,?,?,?,?,0)", (iso(today), "A", t, c, h, lo, c))
+    con.commit()
+    ev = [r for r in evaluate.evaluate(con, cfg) if r["grp"] == "alley"][0]
+    assert ev["strat"]["alley"][:2] == (3.75, "목표 도달")
+    # 시뮬레이션: 규칙 D 는 길목 매수 후보만, A~C 에는 섞이지 않음
+    res = sim.simulate(evaluate.evaluate(con, cfg), cfg)
+    d_rows = [s for s in res["summary"] if s["rule"].startswith("D")]
+    assert any(s["exit"] == "길목 손절·목표" and s["trades"] == 1 and s["sum"] == 3.75 for s in d_rows)
+    assert all(s["trades"] == 0 for s in res["summary"] if s["rule"].startswith("A"))
+    con.executemany("INSERT INTO alley_levels VALUES (?,?,?,?,?,?,?)",
+                    [(iso(today), c, n, lvs[0]["price"], lvs[0]["kind"], lvs[0]["touches"], "최근 매수 신호 3일")
+                     for (c, n), lvs in zip((("A", "에이"), ("B", "비"), ("C", "씨")), lv_by.values())])
+    con.commit()
+    p = watch.write_excel(cfg, con, today, {"alley": aw.uni}, tmp_path / "w.xlsx")
+    rows = {r[0]: r for r in openpyxl.load_workbook(p)["길목"].iter_rows(min_row=2, values_only=True) if r and r[1]}
+    assert rows["에이"][3] == 10000 and "09:20 도착 → 09:30 매수 후보" == rows["에이"][8]
+    assert rows["비"][8] == "09:20 도착 → 09:25 이탈"
