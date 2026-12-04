@@ -279,7 +279,7 @@ def test_watch_signals_and_outcomes(tmp_path, monkeypatch):
     assert out["history"]["n"] == 1 and out["history"]["win"] == 1 and sig["history"] == 2   # 09:05, 09:10 주목
     p = watch.write_excel(cfg, con, dt.date(2026, 11, 10), {"history": uni}, tmp_path / "w.xlsx")
     import openpyxl
-    assert openpyxl.load_workbook(p).sheetnames[:2] == ["성과비교", "실시간_②거래대금이력"]
+    assert openpyxl.load_workbook(p).sheetnames[:3] == ["성과비교", "하루2회시뮬레이션", "실시간_②거래대금이력"]
 
 
 def test_watch_premarket_timing(tmp_path, monkeypatch):
@@ -568,11 +568,12 @@ def test_watch_tags_and_etf_signal_exclusion(tmp_path, monkeypatch):
     p = watch.write_excel(cfg, con, dt.date(2026, 11, 18), {"live": w.uni}, tmp_path / "w.xlsx")
     import openpyxl
     rows = list(openpyxl.load_workbook(p)["태그별성과"].iter_rows(min_row=2, max_row=7, values_only=True))
-    rows = list(openpyxl.load_workbook(p)["태그별성과"].iter_rows(min_row=2, max_row=21, values_only=True))
+    rows = list(openpyxl.load_workbook(p)["태그별성과"].iter_rows(min_row=2, max_row=24, values_only=True))
     assert [x[2] for x in rows] == ["테마동반", "급락반등", "상대강도", "약한상승", "주도주눌림", "최근급등재상승",
                                     "최근급등재상승(~10시)", "최근급등재상승(10~12시)", "최근급등재상승(12시~)",
                                     "이력없음·상승중", "하락중반등", "전일급등", "전일급등 아님", "시장강세", "시장보통",
-                                    "시장약세", "시장꺾임", "지수꺾임", "꺾임 없음", "태그 없음"]
+                                    "시장약세", "시장꺾임", "지수꺾임", "꺾임 없음", "[지수] 코스닥 플러스",
+                                    "[지수] 코스닥 마이너스", "[지수] 코스피+ 코스닥−", "태그 없음"]
     assert rows[0][3] == 1   # 매수는 로보티즈 1건
 
 
@@ -1033,6 +1034,9 @@ def test_market_flow_record_and_turn_tags(tmp_path, monkeypatch):
     assert st == {"br": 60.0, "br_peak": 90.0, "kq": 0.3, "kq_peak": 1.5, "kp": 0.4}
     assert watch.turn_tags({}, st) == ["시장꺾임(90→60)", "지수꺾임(코스닥 -1.2%p)"]
     assert watch.turn_tags({}, watch.market_state(watch.market_series(con, "2026-12-02"), "09:30")) == []
+    # 장 시작(09:00) 값은 갱신 전이라 '그날 고점'에 넣지 않음
+    con.execute("INSERT INTO market_tick VALUES ('2026-12-02','09:00',36.0,2500.0,0.0,860.0,2.0)")
+    assert watch.market_state(watch.market_series(con, "2026-12-02"), "10:30")["kq_peak"] == 1.5
 
     # 지난 기록: market_tick 이 없는 날은 저장된 ① 스냅샷으로 상승비율을 채우고 시장꺾임을 붙임 (지수는 없음)
     d = "2026-11-28"
@@ -1058,3 +1062,75 @@ def test_market_flow_record_and_turn_tags(tmp_path, monkeypatch):
     cats = {x[2]: x[3] for x in wb["태그별성과"].iter_rows(min_row=2, values_only=True)
             if x and x[0] == "①거래대금상위" and x[1] == "누적"}
     assert cats["시장꺾임"] == 2 and cats["지수꺾임"] == 1 and cats["꺾임 없음"] == 1
+    assert cats["[지수] 코스닥 플러스"] == 2 and cats["[지수] 코스닥 마이너스"] == 0     # 11-28 은 지수 기록 없음
+    assert "하루2회시뮬레이션" in wb.sheetnames
+
+
+def test_upper_limit_signal_excluded(tmp_path, monkeypatch):
+    """12-04 신성델타테크 +29.97%: 상한가 종목은 살 수 없으니 매수 신호에서 빼고(주목은 남김), 지난 기록은 성과에서 뺀다"""
+    import pandas as pd
+    from stock100 import evaluate, watch
+    cfg, con = _watch_env(tmp_path, monkeypatch, {"watch": {"groups": {"live": {"top_n": 6, "fetch_n": 8}}}})
+
+    def board(rows):
+        return pd.DataFrame([{"code": c, "name": n, "price": p, "pct": r, "value": v * 1e8, "rank": i + 1}
+                             for i, (c, n, p, r, v) in enumerate(rows)])
+
+    fill = [(f"F{i}", f"가{i}", 10000, 0.0, 900 - i * 100) for i in range(4)]
+    boards = [board(fill + [("U", "상한가종목", 12500, 25.0, 300), ("N", "보통종목", 10000, 3.0, 200)]),
+              board([("U", "상한가종목", 12990, 29.9, 1000), ("N", "보통종목", 10200, 5.0, 950)] + fill)]
+
+    class Feed:
+        def live_top(self, n):
+            return boards.pop(0)
+
+        def quotes(self, codes):
+            return pd.DataFrame(columns=["code", "name", "price", "pct", "value", "strength"])
+
+        def market_rank(self, n=300):
+            return {}
+
+    tf = watch.TickFeed(Feed(), live_n=8, con=con, cfg=cfg)
+    w = watch.Watcher(cfg, con, tf, pd.DataFrame(columns=watch.UNI_COLS), dt.date(2026, 12, 4), "live")
+    for k in range(2):
+        tf.begin([])
+        r = w.tick(dt.datetime(2026, 12, 4, 10, 15 + 5 * k))
+    kinds = {(s["code"], s["kind"]) for s in r["signals"]}
+    assert ("U", "주목") in kinds and ("U", "매수") not in kinds and ("N", "매수") in kinds
+
+    # 예전 기록에 남은 상한가 매수 → '상한가' 표시가 붙고 성과 계산에서 빠짐
+    con.execute("INSERT INTO watch_signals2 (date, time, grp, code, name, kind, price, pct) "
+                "VALUES ('2026-12-03','10:15','live','Z','신성델타테크','매수',42500,29.97)")
+    con.execute("INSERT INTO watch_outcomes (date, grp, time, code, name, entry, qty, rmax, tags) "
+                "VALUES ('2026-12-03','live','10:15','Z','신성델타테크',42500,10,0,'')")
+    con.commit()
+    watch.retag(con, cfg)
+    assert con.execute("SELECT tags FROM watch_outcomes WHERE code='Z'").fetchone()[0] == "상한가"
+    assert all(o["code"] != "Z" for o in evaluate.evaluate(con, cfg))
+
+
+def test_two_trades_a_day_simulation(tmp_path, monkeypatch):
+    """하루 2번: 규칙을 통과한 신호 중 시간순 먼저 2종목 (같은 시각이면 5분 대금 큰 쪽, 같은 종목 하루 한 번)"""
+    from stock100 import sim
+    cfg, con = _watch_env(tmp_path, monkeypatch)
+
+    def row(d, t, code, br, sc, cf, fx, tags="", pos="중간", grp="live"):
+        return {"date": d, "grp": grp, "time": t, "code": code, "name": code, "breadth": br, "tags": tags, "lv_pos": pos,
+                "strat": {"stopclose": (sc, "", ""), "confirm": (cf, "", ""), "fixed": (fx, "", "")}}
+
+    d1, d2 = "2026-12-03", "2026-12-04"
+    rows = [row(d1, "09:10", "A", 90, 5, 2, 3), row(d1, "09:10", "B", 90, -3, -1, -3, tags="전일급등(+20%)"),
+            row(d1, "09:10", "A", 90, 5, 2, 3, grp="history"),                       # 같은 종목 → 한 번만
+            row(d1, "09:15", "C", 70, 8, 6, 3), row(d1, "09:20", "D", 88, -3, -1, -3, pos="신고가"),
+            row(d1, "09:30", "E", 90, 4, 1, 3), row(d2, "10:00", "F", 50, -3, -1, -3)]
+    dval = {(d1, "live", "09:10", "B"): 90e8, (d1, "live", "09:10", "A"): 30e8}
+    res = sim.simulate(rows, cfg, dval)
+    by = {(s["rule"][0], s["exit"]): s for s in res["summary"]}
+    pk = {(dd["rule"][0], dd["date"]): [r["code"] for r in dd["picks"]] for dd in res["daily"]}
+    assert pk[("A", d1)] == ["B", "A"] and pk[("A", d2)] == ["F"]                 # 09:10 동시 → 대금 큰 B 먼저
+    assert pk[("B", d1)] == ["B", "A"] and pk[("B", d2)] == []                    # 시장강세(85%↑)만
+    assert pk[("C", d1)] == ["A", "E"]                                            # 전일급등 B·신고가 D 제외, C 는 70%
+    a, c = by[("A", "-3% 손절 + 종가 보유")], by[("C", "-3% 손절 + 종가 보유")]
+    assert (a["trades"], a["sum"], a["days"], a["all_days"], a["worst"]) == (3, -1.0, 2, 2, -3.0)
+    assert (c["trades"], c["sum"], c["won"], c["win"]) == (2, 9.0, 180_000, 100.0)   # 1회 200만원 × 9%
+    assert (a["first"], a["second"]) == (1.0, -3.0)                               # 앞 절반 날 / 뒤 절반 날

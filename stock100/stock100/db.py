@@ -122,7 +122,8 @@ def connect(path: Path) -> sqlite3.Connection:
                        ("watch_outcomes", "lv_up REAL"), ("watch_outcomes", "lv_res TEXT"),
                        ("watch_outcomes", "lv_dn REAL"), ("watch_outcomes", "lv_sup TEXT"),
                        ("watch_outcomes", "lv_rr REAL"), ("watch_outcomes", "lv_pos TEXT"),
-                       ("watch_outcomes", "lv_dayhi REAL")):        # 당일 신호 전 고점까지 %
+                       ("watch_outcomes", "lv_dayhi REAL"),         # 당일 신호 전 고점까지 %
+                       ("watch_outcomes", "kq REAL"), ("watch_outcomes", "kp REAL")):   # 신호 때 코스닥·코스피 %
         if col.split()[0] not in {r[1] for r in con.execute(f"PRAGMA table_info({table})")}:
             con.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
     return con

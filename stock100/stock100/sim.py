@@ -1,0 +1,124 @@
+"""하루 2번 매매 시뮬레이션 — 실시간처럼, 그날 규칙을 통과한 매수 신호 중 시간순으로 먼저 온 2종목만 산다고 가정한다.
+
+같은 시각에 여러 신호가 나면 5분 거래대금이 큰 쪽을 먼저, 같은 종목은 하루 한 번만 산다.
+매도 방법별 결과는 evaluate.py 가 계산한 값(1분봉이 있으면 1분봉)을 그대로 쓴다. 상한가 신호는 이미 빠져 있다.
+"""
+from __future__ import annotations
+
+import statistics as st
+
+
+def _strong(x):
+    return lambda r: r.get("breadth") is not None and r["breadth"] >= x["strong"]
+
+
+def rules(cfg) -> list[tuple[str, object]]:
+    tg = cfg["watch"].get("tags", {})
+    x = {"strong": float(tg.get("market_strong_pct", 85.0))}
+    strong = _strong(x)
+    return [
+        ("A 전체", lambda r: True),
+        (f"B 시장강세({x['strong']:g}%↑)만", strong),
+        ("C 시장강세 + 전일급등·신고가 제외", lambda r: strong(r) and "전일급등" not in (r.get("tags") or "")
+         and "신고가" not in (r.get("lv_pos") or "")),
+    ]
+
+
+def exits(cfg) -> list[tuple[str, str]]:
+    from .evaluate import strategies
+    names = dict(strategies(cfg))
+    return [(k, names[k]) for k in ("stopclose", "confirm", "fixed") if k in names]
+
+
+def _val(r, k):
+    v = (r.get("strat") or {}).get(k)
+    return v[0] if v and v[0] is not None else None
+
+
+def picks(rows, rule, exit_keys, dval=None, n=2) -> dict[str, list[dict]]:
+    """{날짜: [그날 산 신호(최대 n개)]} — 결과를 계산할 수 없는 신호(가격 기록 없음)는 건너뜀"""
+    dval = dval or {}
+    days = sorted({r["date"] for r in rows})
+    out = {}
+    for d in days:
+        cand = [r for r in rows if r["date"] == d and rule(r) and all(_val(r, k) is not None for k in exit_keys)]
+        cand.sort(key=lambda r: (r["time"], -(dval.get((r["date"], r["grp"], r["time"], r["code"])) or 0),
+                                 r["grp"] != "live"))
+        got, seen = [], set()
+        for r in cand:
+            if r["code"] in seen:
+                continue
+            got.append(r)
+            seen.add(r["code"])
+            if len(got) == n:
+                break
+        out[d] = got
+    return out
+
+
+def simulate(rows, cfg, dval=None, n=2) -> dict:
+    """규칙 × 매도 방법별 요약과 날짜별 내역"""
+    w = cfg["watch"]
+    per_trade = float(w["cash"]) * float(w["buy_ratio"])
+    ex = exits(cfg)
+    keys = [k for k, _ in ex]
+    summary, daily = [], []
+    for rname, rule in rules(cfg):
+        pk = picks(rows, rule, keys, dval, n)
+        days = sorted(pk)
+        cum = {k: 0.0 for k in keys}
+        for d in days:
+            day = {k: round(sum(_val(r, k) for r in pk[d]), 2) for k in keys}
+            for k in keys:
+                cum[k] = round(cum[k] + day[k], 2)
+            daily.append({"date": d, "rule": rname, "picks": pk[d], "day": day, "cum": dict(cum)})
+        half = len(days) // 2
+        for k, kname in ex:
+            trades = [_val(r, k) for d in days for r in pk[d]]
+            day_sum = [sum(_val(r, k) for r in pk[d]) for d in days if pk[d]]
+            first = [_val(r, k) for d in days[:half] for r in pk[d]]
+            second = [_val(r, k) for d in days[half:] for r in pk[d]]
+            summary.append({
+                "rule": rname, "exit": kname, "trades": len(trades), "days": sum(1 for d in days if pk[d]),
+                "all_days": len(days), "avg": round(st.mean(trades), 2) if trades else None,
+                "win": round(sum(t > 0 for t in trades) / len(trades) * 100, 1) if trades else None,
+                "sum": round(sum(trades), 2), "won": round(sum(trades) / 100 * per_trade),
+                "worst": round(min(day_sum), 2) if day_sum else None, "best": round(max(day_sum), 2) if day_sum else None,
+                "plus_days": round(sum(s > 0 for s in day_sum) / len(day_sum) * 100, 1) if day_sum else None,
+                "first": round(st.mean(first), 2) if first else None,
+                "second": round(st.mean(second), 2) if second else None})
+    return {"summary": summary, "daily": daily, "exits": ex, "per_trade": per_trade}
+
+
+def write_sheet(wb, cfg, con, rows, sheet_fn):
+    """엑셀 '하루2회시뮬레이션' 시트 (누적 전체 날짜)"""
+    dval, pct = {}, {}
+    for r in con.execute("SELECT date, grp, time, code, d_value, pct FROM watch_signals2 WHERE kind='매수'"):
+        dval[(r["date"], r["grp"], r["time"], r["code"])] = r["d_value"]
+        pct[(r["date"], r["grp"], r["time"], r["code"])] = r["pct"]
+    res = simulate(rows, cfg, dval)
+    ex = res["exits"]
+    ws = sheet_fn(wb, "하루2회시뮬레이션", ["규칙", "매도 방법", "매매 수", "매매한 날", "전체 날", "1회 평균(%)", "승률(%)",
+                                     "합계(%)", f"손익(원, 1회 {res['per_trade']:,.0f}원)", "최악의 날(%)", "최고의 날(%)",
+                                     "플러스 날(%)", "앞 절반 날 1회 평균(%)", "뒤 절반 날 1회 평균(%)"],
+                  [30, 22, 8, 9, 8, 11, 8, 9, 20, 11, 11, 11, 18, 18])
+    for s in res["summary"]:
+        ws.append([s["rule"], s["exit"], s["trades"], s["days"], s["all_days"], s["avg"], s["win"], s["sum"], s["won"],
+                   s["worst"], s["best"], s["plus_days"], s["first"], s["second"]])
+    ws.append([])
+    for line in ("하루 2번 매매 가정: 그날 규칙을 통과한 매수 신호 중 시간순으로 먼저 온 2종목 (같은 시각이면 5분 거래대금이 큰 쪽, "
+                 "같은 종목은 하루 한 번). 지나간 결과를 보고 고르지 않으므로 실제로 따라 할 수 있는 방식.",
+                 "규칙 A = 모든 신호 / B = 신호 때 상위 100 상승비율이 시장강세 기준 이상 / C = B 에서 전일급등·신고가 위치 제외.",
+                 "앞·뒤 절반 = 날짜를 반으로 나눠 따로 본 평균. 두 값이 비슷해야 우연이 아닌 규칙. 상한가 신호는 살 수 없어 뺌.",
+                 "아래 = 날짜별로 산 종목과 그날 합계 (각 매도 방법), 누적 합계."):
+        ws.append([line])
+    ws.append([])
+    ws.append(["날짜", "규칙", "1번째", "2번째"] + [f"{n} 그날(%)" for _, n in ex] + [f"{n} 누적(%)" for _, n in ex])
+    for dd in res["daily"]:
+        desc = []
+        for r in dd["picks"]:
+            p = pct.get((r["date"], r["grp"], r["time"], r["code"]))
+            desc.append(f"{r['time']} {r['name']}" + (f" ({p:+.1f}%)" if p is not None else ""))
+        desc += [""] * (2 - len(desc))
+        ws.append([dd["date"], dd["rule"], desc[0], desc[1]] + [dd["day"][k] for k, _ in ex] + [dd["cum"][k] for k, _ in ex])
+    return res
