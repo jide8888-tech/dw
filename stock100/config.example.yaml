@@ -101,6 +101,7 @@ watch:                    # 장중 5분 감시 (python -m stock100 watch, 키움
     hold_stop_pct: 3.0       # '-3% 손절 + 종가 보유': -3% 에 닿으면 손절, 안 닿으면 종가까지
   exclude_new_listing: true  # 상장 첫날 종목은 신호 제외
   record_index: true      # 5분마다 코스피·코스닥 지수 기록 (엑셀 '시장흐름' 시트, 지수꺾임 표시)
+  exclude_upper_limit: true  # 상한가 종목은 매수 신호에서 뺌 (주목은 남김)
   levels:                 # 가격대 분석 (저녁 evening / watch --report 때 신호 종목 일봉으로 계산, 표시만)
     lookback_days: 60     # 최근 60거래일 고점·매물대
     near_pct: 3.0         # 저항앞 / 지지근처 = 3% 이내
@@ -130,6 +131,7 @@ watch:                    # 장중 5분 감시 (python -m stock100 watch, 키움
     market_min_stocks: 20   # 상위 목록이 이보다 적으면 계산하지 않음 (① 그룹을 켰을 때만 계산)
     market_drop_pts: 10.0   # 시장꺾임: 상승비율이 그날 그때까지 고점보다 10%p 이상 낮아짐 (12-02: 92% → 78%)
     index_drop_pct: 1.0     # 지수꺾임: 코스닥이 그날 고점보다 1%p 이상 내려옴
+    upper_limit_pct: 29.5   # 상한가: 신호 때 +29.5% 이상이면 살 수 없으니 매수 신호·성과에서 뺌
 
 morning:                  # Day 41~: 새벽 예습
   queries: [특징주, 상한가, 공급계약, 수주, 합작, 세계 최초, 인수, 정부 지원]

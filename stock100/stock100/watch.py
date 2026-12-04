@@ -127,7 +127,7 @@ def is_etf(name: str) -> bool:
 
 
 # ------------------------------------------------------------------ 신호 표시: 하락중반등 · 전일급등 · 시장강세/약세
-NEW_TAGS = ("하락중반등", "전일급등", "시장강세", "시장약세", "시장꺾임", "지수꺾임")   # 저장된 기록에 다시 계산해 붙이는 표시
+NEW_TAGS = ("하락중반등", "전일급등", "시장강세", "시장약세", "시장꺾임", "지수꺾임", "상한가")   # 다시 계산해 붙이는 표시
 LEADER_TAGS = ("주도주눌림", "최근급등재상승")                    # 최근 급등 이력(②) 종목: 신호 때 하락 중 / 상승 중
 
 
@@ -173,8 +173,11 @@ def leaders_on(con, date):
 
 
 def extra_tags(tg: dict, pct, surge, breadth) -> list[str]:
-    """하락중반등 = 신호 때 전일 대비 하락 중 / 전일급등 = 전 거래일 +15%↑ / 시장강세·약세 = 상위 100 중 상승 종목 비율"""
+    """하락중반등 = 신호 때 전일 대비 하락 중 / 전일급등 = 전 거래일 +15%↑ / 시장강세·약세 = 상위 100 중 상승 종목 비율 /
+    상한가 = 신호 때 +29.5% 이상 (살 수 없는 신호 → 성과 계산에서 뺌)"""
     t = []
+    if pct is not None and pct >= float(tg.get("upper_limit_pct", 29.5)):
+        t.append("상한가")
     if pct is not None and pct < 0:
         t.append("하락중반등")
     if surge is not None:
@@ -210,10 +213,11 @@ def backfill_market(con, cfg, date=None) -> int:
     return n
 
 
-def market_series(con, date) -> list:
-    """그날 시장 흐름 [(시각, 상승비율, 코스피%, 코스닥%)] 시각 순"""
+def market_series(con, date, skip=("09:00",)) -> list:
+    """그날 시장 흐름 [(시각, 상승비율, 코스피%, 코스닥%)] 시각 순. 장 시작 시각(09:00) 값은 뺀다:
+    아직 갱신 전 값이라(12-04: 코스닥 0.00%, 상승비율 36%) '그날 고점'으로 쓰면 안 된다"""
     return [tuple(r) for r in con.execute("SELECT time, breadth, kospi_pct, kosdaq_pct FROM market_tick WHERE date=? "
-                                          "ORDER BY time", (iso(date),))]
+                                          "ORDER BY time", (iso(date),)) if r[0] not in skip]
 
 
 def market_state(series, hm) -> dict:
@@ -264,7 +268,7 @@ def retag(con, cfg, date=None) -> int:
             if d not in surge_by:       # 전 거래일 = 기록이 있는 날 중 바로 앞 날
                 surge_by[d] = prev_surge_map(con, cfg, max((x for x in days if x < d), default=None))
             if d not in series_by:
-                series_by[d] = market_series(con, d)
+                series_by[d] = market_series(con, d, (cfg["watch"].get("start", "09:00"),))
             if (d, hm) not in br_by:
                 br_by[(d, hm)] = market_state(series_by[d], hm)
             mst = br_by[(d, hm)]
@@ -294,7 +298,12 @@ def retag(con, cfg, date=None) -> int:
                 keep = ([tt] if tt else []) + keep
             lead = leader_tags(_f(pct), r["code"] in leaders) if leaders is not None else []
             tags = ",".join(keep + lead + extra_tags(tg, _f(pct), surge_by[d].get(r["code"]), br) + turn_tags(tg, mst))
-            if tags != (r["tags"] or "") or br != r["breadth"]:
+            if table == "watch_outcomes":       # 신호 때 코스피·코스닥 (태그별성과 [지수] 구분)
+                if tags != (r["tags"] or "") or br != r["breadth"] or mst["kq"] != r["kq"] or mst["kp"] != r["kp"]:
+                    con.execute("UPDATE watch_outcomes SET tags=?, breadth=?, kq=?, kp=? WHERE rowid=?",
+                                (tags, br, mst["kq"], mst["kp"], r["rid"]))
+                    n += 1
+            elif tags != (r["tags"] or "") or br != r["breadth"]:
                 con.execute(f"UPDATE {table} SET tags=?, breadth=? WHERE rowid=?", (tags, br, r["rid"]))
                 n += 1
     con.commit()
@@ -637,6 +646,9 @@ class Watcher:
                 new = set(self.feed.new_listings(self.date)) if hasattr(self.feed, "new_listings") else set()
                 first_day = q.index.isin(list(new)) | (q["pct"].abs() > 30)
                 red, buy = red & ~first_day, buy & ~first_day
+            if w.get("exclude_upper_limit", True):
+                # 상한가(+29.5%↑)는 살 수 없으니 매수 신호에서 뺀다 (12-04 신성델타테크 +29.97%, 주목은 남김)
+                buy = buy & ~(q["pct"] >= float(w.get("tags", {}).get("upper_limit_pct", 29.5)))
             if self.live:       # 신호는 지금 100위 안에 있는 종목만 (101~200위는 다음 회차 비교용)
                 inside = q["mk_rank"].fillna(10 ** 6) <= top_n
                 if gc.get("exclude_etf_signals", True):     # ETF·ETN 은 순위 계산에만 쓰고 신호는 내지 않음
@@ -704,7 +716,8 @@ class Watcher:
         하락중반등(신호 때 전일 대비 하락 중) / 전일급등(전 거래일 +15%↑) / 시장강세·시장약세(상위 100 중 상승 비율)"""
         leaders = set(getattr(self.feed, "leaders", set()) or set())
         surge = getattr(self.feed, "prev_surge", None) or {}
-        turn = turn_tags(self.w.get("tags", {}), market_state(market_series(self.con, self.date), now.strftime("%H:%M")))
+        turn = turn_tags(self.w.get("tags", {}), market_state(market_series(self.con, self.date, (self.start_hm,)),
+                                                               now.strftime("%H:%M")))
         tg = self.w.get("tags", {})
         crash = float(tg.get("crash_pct", -10.0))
         need = int(tg.get("theme_min_stocks", 3))
@@ -939,6 +952,10 @@ TAG_CATS = [("테마동반", _has("테마동반")), ("급락반등", _has("급�
             ("시장강세", _has("시장강세")), ("시장보통", _mid_market), ("시장약세", _has("시장약세")),
             ("시장꺾임", _has("시장꺾임")), ("지수꺾임", _has("지수꺾임")),
             ("꺾임 없음", lambda r: "시장꺾임" not in (r.get("tags") or "") and "지수꺾임" not in (r.get("tags") or "")),
+            ("[지수] 코스닥 플러스", lambda r: r.get("kq") is not None and r["kq"] >= 0),
+            ("[지수] 코스닥 마이너스", lambda r: r.get("kq") is not None and r["kq"] < 0),
+            ("[지수] 코스피+ 코스닥−", lambda r: r.get("kq") is not None and r.get("kp") is not None
+             and r["kp"] > 0 and r["kq"] < 0),
             ("태그 없음", lambda r: not r.get("tags")),
             # 가격대 (levels.py): 위치 / 위 저항까지 여유 / 손익비 / 조합
             ("[가격대] 신고가", _pos("신고가")), ("[가격대] 급등일고가돌파", _pos("급등일고가돌파")),
@@ -991,6 +1008,10 @@ def write_excel(cfg, con, date, unis: dict, path):
             "1분봉은 장 마감 후 evening(또는 watch --report)에서 받습니다. 그 전에는 5분 시세로 계산합니다."):
         ws.append([line])
 
+    # 하루 2번 매매 시뮬레이션 (누적 전체 날짜)
+    from .sim import write_sheet as _sim_sheet
+    _sim_sheet(wb, cfg, con, evals["누적"], _sheet)
+
     # 그룹별 실시간
     for g in GROUPS:
         if g not in unis:
@@ -1027,7 +1048,7 @@ def write_excel(cfg, con, date, unis: dict, path):
                 + [f"{n}(%)" for _, n in strats] + ["데이터"],
                 [16, 8, 16, 9, 11, 9, 34, 12, 12, 9, 13, 16, 11, 26, 11, 26, 8, 12, 11, 9, 11, 11, 9, 11, 9, 9, 9, 9, 9, 9]
                 + [14] * len(strats) + [9])
-    series = market_series(con, d)
+    series = market_series(con, d, (w.get("start", "09:00"),))
     for r in evals["오늘"]:
         ms = market_state(series, r["time"])
         kq_dd = round(ms["kq"] - ms["kq_peak"], 2) if ms["kq"] is not None and ms["kq_peak"] is not None else None
@@ -1071,7 +1092,9 @@ def write_excel(cfg, con, date, unis: dict, path):
                "지지까지 3% 이내. 손익비 = 위 저항까지 % ÷ 아래 지지까지 %."])
     ws.append([f"시장꺾임 = 신호 때 상위 100 상승비율이 그날 그때까지 고점보다 {w.get('tags', {}).get('market_drop_pts', 10.0):g}%p 이상 "
                f"낮음 (12-02: 92% → 78%) · 지수꺾임 = 코스닥이 그날 고점보다 {w.get('tags', {}).get('index_drop_pct', 1.0):g}%p 이상 "
-               "내려옴 (지수는 이 기능 이후 기록부터) · 꺾임 없음 = 둘 다 아님. 시각별 흐름은 '시장흐름' 시트."])
+               "내려옴 (지수는 이 기능 이후 기록부터) · 꺾임 없음 = 둘 다 아님. 시각별 흐름은 '시장흐름' 시트. "
+               "[지수] = 신호 때 코스닥 전일 대비 플러스 / 마이너스, 코스피+ 코스닥− = 대형주만 오르고 코스닥은 약한 날 (12-04 09:10). "
+               "상한가(+29.5%↑) 신호는 살 수 없어 성과에서 뺌."])
 
     # 신호기록
     ws = _sheet(wb, "신호기록", ["그룹", "시각", "구분", "종목명", "코드", "현재가", "등락률", "5분 대금증가(억)",

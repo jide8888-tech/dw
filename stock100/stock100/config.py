@@ -58,7 +58,9 @@ DEFAULTS = {
                        # (11-30·12-01: 85%↑ 종가 플러스 62% / 75~85% 31% → 70% 는 너무 낮아 85% 로)
                        "market_strong_pct": 85.0, "market_weak_pct": 40.0, "market_min_stocks": 20,
                        # 시장꺾임 = 상승비율이 그날 고점보다 10%p↓ / 지수꺾임 = 코스닥이 그날 고점보다 1%p↓
-                       "market_drop_pts": 10.0, "index_drop_pct": 1.0},
+                       "market_drop_pts": 10.0, "index_drop_pct": 1.0,
+                       "upper_limit_pct": 29.5},        # 상한가 = 신호 때 +29.5% 이상 (살 수 없음 → 매수 신호·성과에서 뺌)
+              "exclude_upper_limit": True,
               "record_index": True},   # 5분마다 코스피·코스닥 지수 기록 (키움 ka20001)
     "morning": {"queries": ["특징주", "상한가", "공급계약", "수주"], "min_score": 2},
     "track": {"horizons": [1, 3, 5], "hit_pct": 3.0},
