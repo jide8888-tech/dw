@@ -82,6 +82,102 @@ def profile_levels(hist, bins=40, ratio=1.5) -> list[float]:
     return out
 
 
+def surge_day(hist, x):
+    """최근 surge_days 거래일 중 가장 최근 급등일(+15%↑) 봉, 없으면 None"""
+    for i in range(len(hist) - 1, max(0, len(hist) - x["surge_days"]) - 1, -1):
+        if i and hist[i - 1]["close"] and hist[i]["close"] / hist[i - 1]["close"] - 1 >= x["surge"] / 100:
+            return hist[i]
+    return None
+
+
+def daily_levels(hist, x) -> tuple[list[tuple[str, float]], float | None, float]:
+    """일봉 기준 가격대 [(이름, 가격)], 급등일 고가, 기간 고점 — hist 는 오래된 날 → 전날"""
+    prev = hist[-1]
+    h60 = max(b["high"] for b in hist)
+    lv = [("20일 고점", max(b["high"] for b in hist[-20:])), (f"{len(hist)}일 고점", h60)]
+    s = surge_day(hist, x)
+    if s is not None:
+        tag = s["date"][5:]
+        lv += [(f"급등일({tag}) 고가", s["high"]), (f"급등일({tag}) 종가", s["close"]),
+               (f"급등일({tag}) 시가", s["open"]), (f"급등일({tag}) 몸통 50%", (s["open"] + s["close"]) / 2)]
+    lv += [("전일 고가", prev["high"]), ("전일 저가", prev["low"]), ("전일 종가", prev["close"]),
+           ("20일 이동평균", sum(b["close"] for b in hist[-20:]) / len(hist[-20:]))]
+    lv += [("매물대", v) for v in profile_levels(hist, x["bins"], x["hvn"])]
+    return lv, (s["high"] if s is not None else None), h60
+
+
+def touches(hist, level, band) -> int:
+    """그 가격대에 저가가 닿고(±band) 종가는 그 위에서 끝난 날 수 = 몇 번 받쳤나"""
+    return sum(1 for b in hist if abs(b["low"] / level - 1) <= band and b["close"] >= level * (1 - band))
+
+
+def alley_levels(hist, cfg) -> list[dict]:
+    """길목 = 이 종목이 자주 드나든 지지 가격대 (신호 전날까지 일봉).
+    ① 저가가 여러 번(기본 3번↑) 닿고 버틴 가격  ② 매물대  ③ 최근 급등일 시가·몸통 50%
+    같은 가격대(±band)는 하나로 합치고, 받친 횟수가 많은 쪽 이름을 쓴다. 전일 종가 위·20% 아래는 뺀다."""
+    a = cfg["watch"]["groups"].get("alley", {})
+    x = lv_cfg(cfg)
+    band = float(a.get("band_pct", 1.0)) / 100
+    need = int(a.get("min_touches", 3))
+    if len(hist) < 10:
+        return []
+    prev_close = hist[-1]["close"]
+    cands = []
+    for b in hist:                                   # ① 여러 번 받친 저가
+        n = touches(hist, b["low"], band)
+        if n >= need:
+            lows = sorted(c["low"] for c in hist if abs(c["low"] / b["low"] - 1) <= band)
+            cands.append((n, 0, lows[len(lows) // 2], f"저점 {n}번 지지"))
+    for v in profile_levels(hist, x["bins"], x["hvn"]):          # ② 매물대
+        cands.append((touches(hist, v, band), 1, v, "매물대"))
+    s = surge_day(hist, x)
+    if s is not None:                                # ③ 급등을 만든 자리
+        for nm, v in ((f"급등일({s['date'][5:]}) 시가", s["open"]), (f"급등일({s['date'][5:]}) 몸통 50%", (s["open"] + s["close"]) / 2)):
+            cands.append((touches(hist, v, band), 2, v, nm))
+    out: list[dict] = []
+    for n, pri, v, nm in sorted(cands, key=lambda c: (-c[0], c[1], -c[2])):
+        if not (prev_close * 0.80 <= v <= prev_close * (1 + band)):
+            continue
+        if any(abs(v / o["price"] - 1) <= 2 * band for o in out):
+            continue
+        out.append({"price": int(round(v)), "kind": nm, "touches": n})
+    return sorted(out, key=lambda o: -o["price"])
+
+
+def fetch_codes(con, src, cfg, codes, end, quiet=False) -> int:
+    """종목들의 일봉(end 까지)을 받아 둔다 — 길목 감시용. 이미 받은 기간이면 건너뜀. 받은 종목 수"""
+    if not hasattr(src, "ohlcv"):
+        return 0
+    x = lv_cfg(cfg)
+    end = to_date(end)
+    start = end - dt.timedelta(days=int(x["lookback"] * 1.6) + 30)
+    n = 0
+    for code in codes:
+        have = con.execute("SELECT start, end FROM daily_fetch WHERE code=?", (code,)).fetchone()
+        if have and have["start"] <= iso(start) and have["end"] >= iso(end):
+            continue
+        try:
+            df = src.ohlcv(code, start, end)
+        except Exception as e:
+            if not quiet:
+                print(f"[warn] 일봉 실패 {code}: {e.__class__.__name__}")
+            continue
+        con.executemany("INSERT OR REPLACE INTO daily_bars VALUES (?,?,?,?,?,?,?)",
+                        [(code, iso(d), float(b.open), float(b.high), float(b.low), float(b.close), int(b.volume or 0))
+                         for d, b in df.iterrows()])
+        if len(df):
+            con.execute("INSERT OR REPLACE INTO daily_fetch VALUES (?,?,?)", (code, iso(start), iso(end)))
+            n += 1
+    con.commit()
+    return n
+
+
+def history(con, code, before, days=60) -> list:
+    """before 날짜 전까지의 일봉 (오래된 날 → 전날)"""
+    return con.execute("SELECT date, open, high, low, close, volume FROM daily_bars WHERE code=? AND date<? "
+                       "ORDER BY date DESC LIMIT ?", (code, iso(before), days)).fetchall()[::-1]
+
+
 def compute(con, cfg, o) -> dict | None:
     """매수 신호 한 건(watch_outcomes 행)의 위 저항·아래 지지·손익비·위치"""
     x = lv_cfg(cfg)
@@ -94,22 +190,7 @@ def compute(con, cfg, o) -> dict | None:
     if len(hist) < 5:
         return None
     prev = hist[-1]
-    lv: list[tuple[str, float]] = []
-    h20 = max(b["high"] for b in hist[-20:])
-    h60 = max(b["high"] for b in hist)
-    lv += [("20일 고점", h20), (f"{len(hist)}일 고점", h60)]
-    surge_hi = None
-    for i in range(len(hist) - 1, max(0, len(hist) - x["surge_days"]) - 1, -1):     # 가장 최근 급등일
-        if i and hist[i - 1]["close"] and hist[i]["close"] / hist[i - 1]["close"] - 1 >= x["surge"] / 100:
-            s = hist[i]
-            surge_hi = s["high"]
-            tag = s["date"][5:]
-            lv += [(f"급등일({tag}) 고가", s["high"]), (f"급등일({tag}) 종가", s["close"]),
-                   (f"급등일({tag}) 시가", s["open"]), (f"급등일({tag}) 몸통 50%", (s["open"] + s["close"]) / 2)]
-            break
-    lv += [("전일 고가", prev["high"]), ("전일 저가", prev["low"]), ("전일 종가", prev["close"]),
-           ("20일 이동평균", sum(b["close"] for b in hist[-20:]) / len(hist[-20:]))]
-    lv += [("매물대", v) for v in profile_levels(hist, x["bins"], x["hvn"])]
+    lv, surge_hi, h60 = daily_levels(hist, x)
     m = con.execute("SELECT MAX(high) FROM minute_bars WHERE date=? AND code=? AND time<?",
                     (d, code, o["time"])).fetchone()
     dayhi = round((m[0] / p - 1) * 100, 2) if m and m[0] else None       # 당일 신호 전 고점까지 (참고용)

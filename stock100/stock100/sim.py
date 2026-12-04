@@ -16,11 +16,13 @@ def rules(cfg) -> list[tuple[str, object]]:
     tg = cfg["watch"].get("tags", {})
     x = {"strong": float(tg.get("market_strong_pct", 85.0))}
     strong = _strong(x)
+    chase = lambda r: r.get("grp") != "alley"         # A·B·C = ①② 추격형 신호, D = ④ 길목 매수 후보
     return [
-        ("A 전체", lambda r: True),
-        (f"B 시장강세({x['strong']:g}%↑)만", strong),
-        ("C 시장강세 + 전일급등·신고가 제외", lambda r: strong(r) and "전일급등" not in (r.get("tags") or "")
+        ("A 전체", chase),
+        (f"B 시장강세({x['strong']:g}%↑)만", lambda r: chase(r) and strong(r)),
+        ("C 시장강세 + 전일급등·신고가 제외", lambda r: chase(r) and strong(r) and "전일급등" not in (r.get("tags") or "")
          and "신고가" not in (r.get("lv_pos") or "")),
+        ("D ④길목 매수 후보", lambda r: r.get("grp") == "alley"),
     ]
 
 
@@ -63,8 +65,10 @@ def simulate(rows, cfg, dval=None, n=2) -> dict:
     ex = exits(cfg)
     keys = [k for k, _ in ex]
     summary, daily = [], []
+    names = dict(__import__("stock100.evaluate", fromlist=["strategies"]).strategies(cfg))
     for rname, rule in rules(cfg):
         pk = picks(rows, rule, keys, dval, n)
+        ex_rule = ex + ([("alley", names["alley"])] if rname.startswith("D") and "alley" in names else [])
         days = sorted(pk)
         cum = {k: 0.0 for k in keys}
         for d in days:
@@ -73,11 +77,11 @@ def simulate(rows, cfg, dval=None, n=2) -> dict:
                 cum[k] = round(cum[k] + day[k], 2)
             daily.append({"date": d, "rule": rname, "picks": pk[d], "day": day, "cum": dict(cum)})
         half = len(days) // 2
-        for k, kname in ex:
-            trades = [_val(r, k) for d in days for r in pk[d]]
-            day_sum = [sum(_val(r, k) for r in pk[d]) for d in days if pk[d]]
-            first = [_val(r, k) for d in days[:half] for r in pk[d]]
-            second = [_val(r, k) for d in days[half:] for r in pk[d]]
+        for k, kname in ex_rule:
+            trades = [_val(r, k) for d in days for r in pk[d] if _val(r, k) is not None]
+            day_sum = [sum(_val(r, k) or 0 for r in pk[d]) for d in days if pk[d]]
+            first = [_val(r, k) for d in days[:half] for r in pk[d] if _val(r, k) is not None]
+            second = [_val(r, k) for d in days[half:] for r in pk[d] if _val(r, k) is not None]
             summary.append({
                 "rule": rname, "exit": kname, "trades": len(trades), "days": sum(1 for d in days if pk[d]),
                 "all_days": len(days), "avg": round(st.mean(trades), 2) if trades else None,
@@ -108,7 +112,8 @@ def write_sheet(wb, cfg, con, rows, sheet_fn):
     ws.append([])
     for line in ("하루 2번 매매 가정: 그날 규칙을 통과한 매수 신호 중 시간순으로 먼저 온 2종목 (같은 시각이면 5분 거래대금이 큰 쪽, "
                  "같은 종목은 하루 한 번). 지나간 결과를 보고 고르지 않으므로 실제로 따라 할 수 있는 방식.",
-                 "규칙 A = 모든 신호 / B = 신호 때 상위 100 상승비율이 시장강세 기준 이상 / C = B 에서 전일급등·신고가 위치 제외.",
+                 "규칙 A = ①② 추격형 신호 전체 / B = 신호 때 상위 100 상승비율이 시장강세 기준 이상 / C = B 에서 전일급등·신고가 "
+                 "위치 제외 / D = ④ 길목 매수 후보 (단골 종목이 길목에서 버티고 반등할 때, '길목 손절·목표' 매도 포함).",
                  "앞·뒤 절반 = 날짜를 반으로 나눠 따로 본 평균. 두 값이 비슷해야 우연이 아닌 규칙. 상한가 신호는 살 수 없어 뺌.",
                  "아래 = 날짜별로 산 종목과 그날 합계 (각 매도 방법), 누적 합계."):
         ws.append([line])

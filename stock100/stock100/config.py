@@ -35,6 +35,12 @@ DEFAULTS = {
                   # ② 최근 N거래일 거래대금 상위 + 급등 이력
                   "history": {"enabled": True, "label": "②거래대금이력", "lookback_days": 10, "top_n": 100,
                               "min_pct": 15.0, "exclude_etf": True},
+                  # ④ 길목 감시 (alley.py): 단골 종목이 자주 드나든 지지 가격대에서 기다림 (TJR2세: 아는 가격대에서만)
+                  "alley": {"enabled": True, "label": "④길목", "lookback_days": 20, "min_signal_days": 3,
+                            "include_history": True, "max_stocks": 20, "level_days": 60, "band_pct": 1.0,
+                            "min_touches": 3, "zone_pct": 1.0, "break_pct": 1.5, "stop_below_pct": 2.0,
+                            "min_room_pct": 1.5, "bounce_pct": 0.5, "min_value_eok": 1.0,
+                            "first_entry": "09:10", "last_entry": "14:30"},
               },
               "extra_codes": [],
               "value_delta_eok": 5.0, "pct_delta": 1.5,

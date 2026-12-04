@@ -95,6 +95,10 @@ CREATE TABLE IF NOT EXISTS market_tick (        -- 5분마다 시장 흐름: 거
     date TEXT, time TEXT, breadth REAL, kospi REAL, kospi_pct REAL, kosdaq REAL, kosdaq_pct REAL,
     PRIMARY KEY (date, time)
 );
+CREATE TABLE IF NOT EXISTS alley_levels (       -- ④ 길목 감시: 그날 단골 종목의 길목 가격 (받친 횟수)
+    date TEXT, code TEXT, name TEXT, price REAL, kind TEXT, touches INTEGER, why TEXT,
+    PRIMARY KEY (date, code, price)
+);
 CREATE TABLE IF NOT EXISTS daily_fetch (        -- 일봉을 어느 기간까지 받아 두었나 (상장 직후처럼 일봉이 짧아도 다시 안 받게)
     code TEXT PRIMARY KEY, start TEXT, end TEXT
 );
@@ -123,7 +127,10 @@ def connect(path: Path) -> sqlite3.Connection:
                        ("watch_outcomes", "lv_dn REAL"), ("watch_outcomes", "lv_sup TEXT"),
                        ("watch_outcomes", "lv_rr REAL"), ("watch_outcomes", "lv_pos TEXT"),
                        ("watch_outcomes", "lv_dayhi REAL"),         # 당일 신호 전 고점까지 %
-                       ("watch_outcomes", "kq REAL"), ("watch_outcomes", "kp REAL")):   # 신호 때 코스닥·코스피 %
+                       ("watch_outcomes", "kq REAL"), ("watch_outcomes", "kp REAL"),    # 신호 때 코스닥·코스피 %
+                       # ④ 길목 매수 후보: 길목 가격 / 손절가(길목 -2%) / 목표가(위쪽 일봉 저항)
+                       ("watch_outcomes", "alley_level REAL"), ("watch_outcomes", "alley_stop REAL"),
+                       ("watch_outcomes", "alley_target REAL")):
         if col.split()[0] not in {r[1] for r in con.execute(f"PRAGMA table_info({table})")}:
             con.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
     return con
