@@ -1031,7 +1031,7 @@ def test_market_flow_record_and_turn_tags(tmp_path, monkeypatch):
     rows = [tuple(r) for r in con.execute("SELECT * FROM market_tick ORDER BY time")]
     assert rows == [("2026-12-02", "09:30", 90.0, 2600.0, 0.8, 850.0, 1.5), ("2026-12-02", "10:30", 60.0, 2590.0, 0.4, 845.0, 0.3)]
     st = watch.market_state(watch.market_series(con, "2026-12-02"), "10:30")
-    assert st == {"br": 60.0, "br_peak": 90.0, "kq": 0.3, "kq_peak": 1.5, "kp": 0.4}
+    assert st == {"br": 60.0, "br_peak": 90.0, "br_low": 60.0, "kq": 0.3, "kq_peak": 1.5, "kp": 0.4}
     assert watch.turn_tags({}, st) == ["시장꺾임(90→60)", "지수꺾임(코스닥 -1.2%p)"]
     assert watch.turn_tags({}, watch.market_state(watch.market_series(con, "2026-12-02"), "09:30")) == []
     # 장 시작(09:00) 값은 갱신 전이라 '그날 고점'에 넣지 않음
@@ -1227,3 +1227,65 @@ def test_alley_watch_levels_events_and_results(tmp_path, monkeypatch):
     rows = {r[0]: r for r in openpyxl.load_workbook(p)["길목"].iter_rows(min_row=2, values_only=True) if r and r[1]}
     assert rows["에이"][3] == 10000 and "09:20 도착 → 09:30 매수 후보" == rows["에이"][8]
     assert rows["비"][8] == "09:20 도착 → 09:25 이탈"
+
+
+def test_alley_manual_levels_and_market_gate(tmp_path, monkeypatch):
+    """직접 지정 골목(손절·목표 포함, 신호 없어도 단골) + 시장꺾임 뒤 회복 전에는 🟠 보류, 상승비율이 최저보다 10%p 오르면 🟢 매수.
+    보류도 성과 기록 → 시뮬레이션 D(전부) 와 D2(시장 회복 뒤만) 비교 (12-07: 하락 중 한진칼 / 회복 뒤 에이엘로봇)"""
+    import openpyxl
+    import pandas as pd
+    from stock100 import alley, sim, watch, evaluate
+    cfg, con = _watch_env(tmp_path, monkeypatch, {"watch": {"groups": {"alley": {"manual": {
+        263860: [{"price": 45300, "stop": 44000, "target": 50200}, 50500], "100790": "18000"}}}}})
+    man = alley.manual_levels(cfg)
+    assert man["263860"] == [{"price": 50500, "kind": "직접 지정", "touches": None, "stop": None, "target": None},
+                             {"price": 45300, "kind": "직접 지정", "touches": None, "stop": 44000.0, "target": 50200.0}]
+    assert man["100790"][0]["price"] == 18000
+    con.execute("INSERT INTO watch_signals2 (date, time, grp, code, name, kind, price) "
+                "VALUES ('2026-12-03','09:30','live','263860','지니언스','매수',47000)")
+    con.commit()
+    today = dt.date(2026, 12, 8)
+    reg = alley.regulars(con, cfg, today, dt.date(2026, 11, 20))
+    assert [(s["code"], s["why"]) for s in reg] == [("263860", "직접 지정 · 신호 1일"), ("100790", "직접 지정")]
+
+    class Src:                         # 일봉이 없어도 직접 지정 골목으로 감시
+        def ohlcv(self, code, start, end):
+            return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+
+    class Feed:
+        cur = {}
+
+        def quotes(self, codes):
+            return pd.DataFrame([{"code": c, "name": c, "price": p, "pct": 0.0, "value": v, "strength": None}
+                                 for c, (p, v) in self.cur.items() if c in codes])
+
+    feed = Feed()
+    aw = alley.build(cfg, con, Src(), feed, today, dt.date(2026, 11, 20), quiet=True)
+    assert set(aw.codes) == {"263860", "100790"} and aw.levels["263860"][1]["kind"] == "직접 지정"
+    # 시장: 09:05 88% → 09:30 64% (꺾임, 회복 전) → 10:00 44% (최저) → 10:30 56% (+12%p 회복)
+    for t, br in (("09:05", 88), ("09:15", 85), ("09:20", 80), ("09:25", 70), ("09:30", 64), ("09:35", 60),
+                  ("10:00", 44), ("10:30", 56), ("11:00", 70)):
+        con.execute("INSERT INTO market_tick (date, time, breadth) VALUES (?,?,?)", (watch.iso(today), t, br))
+    con.commit()
+    ticks = [("09:15", 46200, 1.0e9), ("09:20", 45500, 1.2e9), ("09:25", 45400, 1.35e9), ("09:30", 45700, 1.6e9),
+             ("09:35", 45500, 1.7e9), ("10:00", 45350, 1.8e9), ("10:30", 45700, 2.2e9), ("11:00", 46000, 2.5e9)]
+    events = []
+    for hm, px, val in ticks:
+        feed.cur = {"263860": (px, val), "100790": (19000, val)}
+        r = aw.tick(dt.datetime.combine(today, dt.time(int(hm[:2]), int(hm[3:]))))
+        events += [(hm, s["kind"], s["tags"]) for s in r["signals"]]
+    assert events == [("09:20", "주목", "길목 45,300(직접 지정)"),
+                      ("09:30", "보류", "길목 45,300(직접 지정),시장하락중(64, 최저 64)"),
+                      ("10:30", "매수", "길목 45,300(직접 지정),시장회복(44→56)")]
+    rows = {r["time"]: dict(r) for r in con.execute("SELECT * FROM watch_outcomes WHERE grp='alley'")}
+    assert (rows["10:30"]["alley_stop"], rows["10:30"]["alley_target"]) == (44000.0, 50200.0)   # 직접 지정 손절·목표
+    watch.retag(con, cfg)                                          # 저장된 시장 흐름으로 다시 계산해도 같은 표시
+    tags = {r["time"]: r["tags"] for r in con.execute("SELECT time, tags FROM watch_outcomes WHERE grp='alley'")}
+    assert "시장하락중(64, 최저 64)" in tags["09:30"] and "시장회복(44→56)" in tags["10:30"]
+    ev = evaluate.evaluate(con, cfg)
+    res = sim.simulate(ev, cfg)
+    pk = {dd["rule"].split()[0]: [r["time"] for r in dd["picks"]] for dd in res["daily"]}
+    assert pk["D"] == ["09:30"] and pk["D2"] == ["10:30"]            # D = 먼저 온 보류 포함 / D2 = 회복 뒤만
+    p = watch.write_excel(cfg, con, today, {"alley": aw.uni}, tmp_path / "w.xlsx")
+    st = {r[1]: r[8] for r in openpyxl.load_workbook(p)["길목"].iter_rows(min_row=2, values_only=True) if r and r[1]}
+    assert st["263860"].endswith("09:20 도착 → 09:30 매수 보류(시장 하락 중) → 10:30 매수 후보")

@@ -22,7 +22,8 @@ def rules(cfg) -> list[tuple[str, object]]:
         (f"B 시장강세({x['strong']:g}%↑)만", lambda r: chase(r) and strong(r)),
         ("C 시장강세 + 전일급등·신고가 제외", lambda r: chase(r) and strong(r) and "전일급등" not in (r.get("tags") or "")
          and "신고가" not in (r.get("lv_pos") or "")),
-        ("D ④길목 매수 후보", lambda r: r.get("grp") == "alley"),
+        ("D ④길목 매수 후보 (시장 상관없이)", lambda r: r.get("grp") == "alley"),
+        ("D2 ④길목 시장 회복 뒤만", lambda r: r.get("grp") == "alley" and "시장하락중" not in (r.get("tags") or "")),
     ]
 
 
@@ -113,7 +114,8 @@ def write_sheet(wb, cfg, con, rows, sheet_fn):
     for line in ("하루 2번 매매 가정: 그날 규칙을 통과한 매수 신호 중 시간순으로 먼저 온 2종목 (같은 시각이면 5분 거래대금이 큰 쪽, "
                  "같은 종목은 하루 한 번). 지나간 결과를 보고 고르지 않으므로 실제로 따라 할 수 있는 방식.",
                  "규칙 A = ①② 추격형 신호 전체 / B = 신호 때 상위 100 상승비율이 시장강세 기준 이상 / C = B 에서 전일급등·신고가 "
-                 "위치 제외 / D = ④ 길목 매수 후보 (단골 종목이 길목에서 버티고 반등할 때, '길목 손절·목표' 매도 포함).",
+                 "위치 제외 / D = ④ 길목 매수 후보 전부 (시장이 빠지는 중의 '보류' 포함) / D2 = 그중 시장꺾임 뒤 상승비율이 "
+                 "그날 최저보다 10%p 이상 회복한 뒤(또는 꺾임이 없을 때)만. '길목 손절·목표' 매도 포함.",
                  "앞·뒤 절반 = 날짜를 반으로 나눠 따로 본 평균. 두 값이 비슷해야 우연이 아닌 규칙. 상한가 신호는 살 수 없어 뺌.",
                  "아래 = 날짜별로 산 종목과 그날 합계 (각 매도 방법), 누적 합계."):
         ws.append([line])

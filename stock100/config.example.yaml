@@ -90,6 +90,11 @@ watch:                    # 장중 5분 감시 (python -m stock100 watch, 키움
       min_room_pct: 1.5   #   진입가와 손절 사이가 1.5% 미만이면 내지 않음
       first_entry: "09:10"   # 매수 후보는 09:10 ~ 14:30 에만
       last_entry: "14:30"
+      need_market_recover: true  # 시장꺾임·지수꺾임 뒤에는
+      market_recover_pts: 10.0   #   상승비율이 그날 최저보다 10%p 이상 올라와야 매수 후보 (아니면 🟠 보류)
+      manual:                 # 직접 지정 골목 — 그 종목은 항상 단골, 그 가격이 '직접 지정' 길목 (종목코드는 따옴표로)
+        # "263860": [45300, 50500]                                   # 지니언스: 가격만
+        # "263860": [{price: 45300, stop: 44000, target: 50200}]     # 손절·목표까지 직접
     history:              # ② 최근 거래대금 상위 + 급등 이력
       enabled: true
       lookback_days: 10   # 최근 10거래일
