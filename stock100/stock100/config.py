@@ -40,7 +40,11 @@ DEFAULTS = {
                             "include_history": True, "max_stocks": 20, "level_days": 60, "band_pct": 1.0,
                             "min_touches": 3, "zone_pct": 1.0, "break_pct": 1.5, "stop_below_pct": 2.0,
                             "min_room_pct": 1.5, "bounce_pct": 0.5, "min_value_eok": 1.0,
-                            "first_entry": "09:10", "last_entry": "14:30"},
+                            "first_entry": "09:10", "last_entry": "14:30",
+                            # 시장꺾임·지수꺾임 뒤에는 상승비율이 그날 최저보다 10%p 이상 회복해야 매수 후보 (아니면 보류)
+                            "need_market_recover": True, "market_recover_pts": 10.0,
+                            # 직접 지정 골목 {종목코드: [가격, ...] 또는 [{price, stop, target}, ...]}
+                            "manual": {}},
               },
               "extra_codes": [],
               "value_delta_eok": 5.0, "pct_delta": 1.5,

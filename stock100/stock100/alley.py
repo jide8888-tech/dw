@@ -8,6 +8,11 @@
   🟢 매수 후보   : 도착 뒤 길목 -1.5% 를 깨지 않고, 그 뒤 최저가보다 +0.5% 이상 올라오며 5분 거래대금이 다시 붙음
                   (09:10~14:30 만, 손절 = 길목 -2%, 진입가와 손절 사이 1.5% 이상, 목표 = 위쪽 일봉 저항)
   ⚪ 길목 이탈   : 길목 -1.5% 아래로 내려감 → 그날 그 길목은 끝
+  🟠 매수 보류   : 반등 조건은 됐지만 시장이 꺾인 뒤(시장꺾임·지수꺾임) 아직 회복 전 — 상승비율이 그날 최저보다
+                  10%p 이상 올라와야 매수 후보 (TJR: 시장 동반 하락은 시장이 돌아서야 반등. 12-07: 하락 중 매수 한진칼 -4.3%,
+                  회복 뒤 에이엘로봇 +4.3%). 보류도 성과는 기록해 규칙 D(전부) 와 D2(시장 회복 뒤만) 를 비교한다.
+직접 지정 골목: config watch.groups.alley.manual 에 종목코드: [가격, ...] 또는 [{price, stop, target}, ...] 를 적으면
+그 종목은 항상 단골이 되고 그 가격이 '직접 지정' 길목이 된다 (손절·목표를 적으면 그 값을 쓴다).
 매수 후보는 ①② 와 똑같이 성과(30분·1시간·종가, 매도 방법별)를 기록하고, '하루2회시뮬레이션' 규칙 D 로 비교한다.
 실제 주문은 하지 않는다.
 """
@@ -33,7 +38,44 @@ def acfg(cfg) -> dict:
             "stop": float(a.get("stop_below_pct", 2.0)) / 100, "room": float(a.get("min_room_pct", 1.5)),
             "bounce": float(a.get("bounce_pct", 0.5)) / 100, "min_val": float(a.get("min_value_eok", 1.0)) * 1e8,
             "first": a.get("first_entry", "09:10"), "last": a.get("last_entry", "14:30"),
-            "level_days": int(a.get("level_days", 60))}
+            "level_days": int(a.get("level_days", 60)),
+            "need_recover": bool(a.get("need_market_recover", True)), "recover": float(a.get("market_recover_pts", 10.0))}
+
+
+def manual_levels(cfg) -> dict[str, list[dict]]:
+    """config 의 직접 지정 골목 {종목코드: [{price, kind='직접 지정', touches, stop, target}]}.
+    값은 [45300, 50500] 처럼 가격만 써도 되고 [{price: 45300, stop: 44000, target: 50200}] 처럼 써도 된다"""
+    raw = (cfg["watch"]["groups"].get(GRP, {}) or {}).get("manual") or {}
+    out: dict[str, list[dict]] = {}
+    for code, items in raw.items():
+        lst = []
+        for it in (items if isinstance(items, list) else [items]):
+            d = it if isinstance(it, dict) else {"price": it}
+            try:
+                price = float(d.get("price"))
+            except (TypeError, ValueError):
+                continue
+            num = lambda v: float(v) if v not in (None, "") else None
+            lst.append({"price": int(round(price)), "kind": "직접 지정", "touches": None,
+                        "stop": num(d.get("stop")), "target": num(d.get("target"))})
+        if lst:
+            out[str(code).strip().zfill(6)] = sorted(lst, key=lambda v: -v["price"])
+    return out
+
+
+def gate_from_state(cfg, st) -> tuple[bool, str]:
+    """길목 매수 시장 조건: 시장꺾임·지수꺾임이 없으면 통과. 있으면 상승비율이 그날 최저보다 recover %p 이상 회복해야 통과.
+    (통과 여부, 표시)"""
+    from .watch import turn_tags
+    a = acfg(cfg)
+    if not a["need_recover"] or not turn_tags(cfg["watch"].get("tags", {}), st):
+        return True, ""
+    br, low = st.get("br"), st.get("br_low")
+    if br is None or low is None:
+        return True, ""
+    if br >= low + a["recover"]:
+        return True, f"시장회복({low:.0f}→{br:.0f})"
+    return False, f"시장하락중({br:.0f}, 최저 {low:.0f})"
 
 
 def regulars(con, cfg, today, since, leaders: dict | None = None) -> list[dict]:
@@ -41,6 +83,15 @@ def regulars(con, cfg, today, since, leaders: dict | None = None) -> list[dict]:
     from .watch import is_etf
     a = acfg(cfg)
     out: dict[str, dict] = {}
+    manual = {}
+    for code in manual_levels(cfg):            # 직접 지정 종목은 항상 단골 (개수 제한에 안 걸림)
+        nm = con.execute("SELECT name FROM watch_signals2 WHERE code=? UNION ALL SELECT name FROM value_rank_daily "
+                         "WHERE code=? UNION ALL SELECT name FROM theme_members WHERE code=? LIMIT 1",
+                         (code, code, code)).fetchone()
+        n = con.execute("SELECT COUNT(DISTINCT date) FROM watch_signals2 WHERE kind='매수' AND code=? AND date>=? "
+                        "AND date<?", (code, iso(since), iso(today))).fetchone()[0]
+        manual[code] = {"code": code, "name": nm[0] if nm else code, "days": n, "manual": True,
+                        "why": "직접 지정" + (f" · 신호 {n}일" if n else "")}
     for r in con.execute("SELECT code, MAX(name) name, COUNT(DISTINCT date) n FROM watch_signals2 WHERE kind='매수' "
                          "AND grp IN ('live','history') AND date>=? AND date<? GROUP BY code",
                          (iso(since), iso(today))).fetchall():
@@ -53,7 +104,8 @@ def regulars(con, cfg, today, since, leaders: dict | None = None) -> list[dict]:
             n = con.execute("SELECT COUNT(DISTINCT date) FROM watch_signals2 WHERE kind='매수' AND code=? AND date>=? "
                             "AND date<?", (code, iso(since), iso(today))).fetchone()[0]
             out[code] = {"code": code, "name": name, "days": n, "why": "② 최근 급등 이력" + (f" · 신호 {n}일" if n else "")}
-    return sorted(out.values(), key=lambda s: (-s["days"], s["name"]))[: a["max"]]
+    rest = sorted((v for c, v in out.items() if c not in manual), key=lambda s: (-s["days"], s["name"]))
+    return list(manual.values()) + rest[: a["max"]]
 
 
 def _level_tag(lv) -> str:
@@ -98,6 +150,8 @@ class AlleyWatcher:
             elif r["kind"] == "매수":
                 st["status"] = "매수"
                 self.bought.add(r["code"])
+            elif r["kind"] == "보류":
+                st["held"] = True
         for (code, _), st in self.state.items():      # 도착 뒤 최저가는 저장된 5분 시세로 다시 계산
             if st.get("status") == "도착":
                 lo = con.execute("SELECT MIN(price) FROM watch_ticks2 WHERE date=? AND grp=? AND code=? AND time>=?",
@@ -113,6 +167,10 @@ class AlleyWatcher:
 
     def bought_codes(self):
         return list(self.bought)
+
+    def _market(self, hm) -> dict:
+        from .watch import market_series, market_state
+        return market_state(market_series(self.con, self.date, (self.w.get("start", "09:00"),)), hm)
 
     def _target(self, code, px):
         above = [v for v in self.resist.get(code, []) if v > px * 1.005]
@@ -156,19 +214,25 @@ class AlleyWatcher:
                     elif (can_buy and code not in self.bought and px >= st["low"] * (1 + a["bounce"])
                           and d_val is not None and d_val >= a["min_val"]
                           and (pv.get("d_value") is None or d_val >= (pv.get("d_value") or 0))):
-                        stop = L * (1 - a["stop"])
+                        stop = lv.get("stop") or L * (1 - a["stop"])          # 직접 지정 손절·목표가 있으면 그 값
                         room = (px - stop) / px * 100
                         if room >= a["room"]:
-                            st["status"] = "매수"
-                            kind = "매수"
-                            st.update(stop=stop, target=self._target(code, px))
+                            ok, gtag = gate_from_state(self.cfg, self._market(hm))
+                            if ok:
+                                st["status"] = "매수"
+                                kind = "매수"
+                            elif not st.get("held"):              # 시장 하락 중: 한 번만 '보류'로 남기고 회복을 기다림
+                                st["held"] = True
+                                kind = "보류"
+                            st.update(stop=stop, target=lv.get("target") or self._target(code, px), gate=gtag)
                 if kind:
-                    tag = _level_tag(lv)
+                    tag = _level_tag(lv) + (f",{st['gate']}" if kind in ("매수", "보류") and st.get("gate") else "")
                     qty = amount = 0
-                    if kind == "매수":
+                    if kind in ("매수", "보류"):              # 보류도 성과는 기록 (규칙 D 와 D2 비교)
                         qty = int(math.floor(float(w["cash"]) * w["buy_ratio"] / px))
                         amount = qty * px
-                        self.bought.add(code)
+                        if kind == "매수":
+                            self.bought.add(code)
                         self.con.execute("INSERT OR REPLACE INTO watch_outcomes (date, grp, time, code, name, entry, qty, r30, r60, "
                                          "rclose, rmax, tags, alley_level, alley_stop, alley_target) "
                                          "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -208,13 +272,19 @@ def build(cfg, con, src, tf, today, since, leaders: dict | None = None, quiet=Fa
     n = levels.fetch_codes(con, src, cfg, [s["code"] for s in stocks], to_date(today) - dt.timedelta(days=1), quiet=quiet)
     lv_by, res_by = {}, {}
     con.execute("DELETE FROM alley_levels WHERE date=?", (iso(today),))
+    man = manual_levels(cfg)
+    band = float((cfg["watch"]["groups"].get(GRP, {}) or {}).get("band_pct", 1.0)) / 100
     for s in stocks:
         hist = levels.history(con, s["code"], today, a["level_days"])
-        lvs = levels.alley_levels(hist, cfg)
+        lvs = levels.alley_levels(hist, cfg) if len(hist) else []
+        if s["code"] in man:               # 직접 지정 골목이 먼저, 그 근처(±2%) 자동 길목은 뺌
+            mine = [dict(v, touches=levels.touches(hist, v["price"], band) if hist else None) for v in man[s["code"]]]
+            lvs = sorted(mine + [v for v in lvs if all(abs(v["price"] / m["price"] - 1) > 2 * band for m in mine)],
+                         key=lambda v: -v["price"])
         if not lvs:
             continue
         lv_by[s["code"]] = lvs
-        res_by[s["code"]] = sorted(v for _, v in levels.daily_levels(hist, x)[0])
+        res_by[s["code"]] = sorted(v for _, v in levels.daily_levels(hist, x)[0]) if len(hist) >= 5 else []
         con.executemany("INSERT OR REPLACE INTO alley_levels VALUES (?,?,?,?,?,?,?)",
                         [(iso(today), s["code"], s["name"], lv["price"], lv["kind"], lv["touches"], s["why"])
                          for lv in lvs])
@@ -231,7 +301,8 @@ def build(cfg, con, src, tf, today, since, leaders: dict | None = None, quiet=Fa
 def print_tick(cfg, res):
     sig = res["signals"]
     print(f"[{res['time']}] ④길목 {res.get('n_watch', 0)}종목 · 🟡 도착 {sum(s['kind'] == '주목' for s in sig)} · "
-          f"🟢 매수 후보 {sum(s['kind'] == '매수' for s in sig)} · ⚪ 이탈 {sum(s['kind'] == '이탈' for s in sig)}")
+          f"🟢 매수 후보 {sum(s['kind'] == '매수' for s in sig)} · 🟠 보류 {sum(s['kind'] == '보류' for s in sig)} · "
+          f"⚪ 이탈 {sum(s['kind'] == '이탈' for s in sig)}")
     w = cfg["watch"]
     for s in sig:
         lv = s["level"]
@@ -240,6 +311,9 @@ def print_tick(cfg, res):
                   f"{lv['price']:,.0f}원 {lv['kind']} (받친 횟수 {lv['touches']})")
         elif s["kind"] == "이탈":
             print(f"   ⚪ 길목 이탈 {s['name']} {s['price']:,.0f}원 < {lv['price']:,.0f}원 -{acfg(cfg)['brk'] * 100:g}%")
+        elif s["kind"] == "보류":
+            print(f"   🟠 매수 보류 {s['name']}({s['code']}) {s['price']:,.0f}원 · 길목 {lv['price']:,.0f}원 반등이지만 "
+                  f"{s['tags'].split(',')[-1]} → 상승비율이 최저보다 {acfg(cfg)['recover']:g}%p 오르면 다시 봄")
         else:
             tgt = f"{s['target']:,.0f}원 ({(s['target'] / s['price'] - 1) * 100:+.1f}%)" if s.get("target") else "없음"
             print(f"   🟢 매수 후보 {s['name']}({s['code']}) {s['price']:,.0f}원 {s['pct']:+.2f}% · 길목 {lv['price']:,.0f}원"
@@ -260,7 +334,7 @@ def write_sheet(wb, cfg, con, date, sheet_fn):
                                                      (d, GRP, last))} if last else {}
     ev: dict[tuple[str, float], list[str]] = {}
     for r in con.execute("SELECT time, code, kind, tags FROM watch_signals2 WHERE date=? AND grp=? ORDER BY time", (d, GRP)):
-        k = {"주목": "도착", "매수": "매수 후보", "이탈": "이탈"}.get(r["kind"], r["kind"])
+        k = {"주목": "도착", "매수": "매수 후보", "이탈": "이탈", "보류": "매수 보류(시장 하락 중)"}.get(r["kind"], r["kind"])
         ev.setdefault((r["code"], _tag_price(r["tags"])), []).append(f"{r['time']} {k}")
     ws = sheet_fn(wb, "길목", ["종목명", "코드", "단골 이유", "길목 가격", "길목 종류", "받친 횟수", f"지금가({last or '-'})",
                              "길목까지(%)", "오늘 상태"], [16, 9, 22, 11, 22, 9, 13, 11, 34])
