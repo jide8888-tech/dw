@@ -1289,3 +1289,53 @@ def test_alley_manual_levels_and_market_gate(tmp_path, monkeypatch):
     p = watch.write_excel(cfg, con, today, {"alley": aw.uni}, tmp_path / "w.xlsx")
     st = {r[1]: r[8] for r in openpyxl.load_workbook(p)["길목"].iter_rows(min_row=2, values_only=True) if r and r[1]}
     assert st["263860"].endswith("09:20 도착 → 09:30 매수 보류(시장 하락 중) → 10:30 매수 후보")
+
+
+def test_alley_exhaustion_then_inflow_tag(tmp_path, monkeypatch):
+    """⚡ 매도소진→재유입: 길목에 닿기 전 5분 대금이 말랐다가(그날 평균의 절반 이하) 매수 때 2.5배↑·5억↑ 터짐.
+    지니언스 12-07 09:35 (47억→138억), 12-09 13:50 (17억→107억) 은 표시, 꾸준한 대금·작은 반등은 표시 안 함"""
+    import pandas as pd
+    from stock100 import alley, evaluate, sim, watch
+    cfg, con = _watch_env(tmp_path, monkeypatch, {"watch": {"groups": {"alley": {"manual": {"263860": [10000]}}}}})
+    E = 1e8
+    d1207 = [("09:05", 284), ("09:10", 207), ("09:15", 249), ("09:20", 169), ("09:25", 114), ("09:30", 47), ("09:35", 138)]
+    assert alley.exhaustion_tag([(t, v * E) for t, v in d1207], cfg) == "매도소진→재유입(47억→138억)"
+    d1209 = [("09:05", 326), ("09:10", 369), ("09:15", 201), ("09:20", 85), ("10:00", 46), ("11:00", 9), ("12:30", 8),
+             ("12:45", 6), ("13:00", 7), ("13:20", 17), ("13:25", 25), ("13:30", 44), ("13:35", 33), ("13:40", 27),
+             ("13:45", 33), ("13:50", 107)]
+    assert alley.exhaustion_tag([(t, v * E) for t, v in d1209], cfg) == "매도소진→재유입(17억→107억)"
+    steady = [("09:05", 50), ("09:10", 52), ("09:15", 48), ("09:20", 51), ("09:25", 49), ("09:30", 55)]
+    assert alley.exhaustion_tag([(t, v * E) for t, v in steady], cfg) is None
+    small = d1207[:-1] + [("09:35", 90)]                              # 47억 → 90억 = 1.9배 → 아님
+    assert alley.exhaustion_tag([(t, v * E) for t, v in small], cfg) is None
+
+    # 장중: 길목 10,000 에 내려오며 대금 30→25→20→4→2억 (마름) → 09:45 반등하며 20억 → 매수 후보 + ⚡
+    today = dt.date(2026, 12, 10)
+
+    class Feed:
+        cur = {}
+
+        def quotes(self, codes):
+            return pd.DataFrame([{"code": c, "name": "지니언스", "price": p, "pct": 0.0, "value": v, "strength": None}
+                                 for c, (p, v) in self.cur.items() if c in codes])
+
+    class Src:
+        def ohlcv(self, code, start, end):
+            return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+
+    feed = Feed()
+    aw = alley.build(cfg, con, Src(), feed, today, dt.date(2026, 11, 20), quiet=True)
+    got = []
+    for hm, px, val in (("09:15", 10600, 50e8), ("09:20", 10300, 80e8), ("09:25", 10200, 105e8), ("09:30", 10150, 125e8),
+                        ("09:35", 10080, 129e8), ("09:40", 10020, 131e8), ("09:45", 10120, 151e8), ("10:00", 10400, 160e8)):
+        feed.cur = {"263860": (px, val)}
+        got += [(hm, s["kind"], s["tags"]) for s in aw.tick(dt.datetime.combine(today, dt.time(int(hm[:2]), int(hm[3:]))))["signals"]]
+    assert got == [("09:35", "주목", "길목 10,000(직접 지정)"),
+                   ("09:45", "매수", "길목 10,000(직접 지정),매도소진→재유입(2.0억→20억)")]
+    watch.retag(con, cfg)                                       # 저장된 5분 대금으로 다시 계산해도 같음
+    tags = con.execute("SELECT tags FROM watch_outcomes WHERE grp='alley'").fetchone()[0]
+    assert tags.endswith("매도소진→재유입(2.0억→20억)")
+    assert watch.retag(con, cfg) == 0
+    res = sim.simulate(evaluate.evaluate(con, cfg), cfg)
+    d3 = [dd for dd in res["daily"] if dd["rule"].startswith("D3")]
+    assert [r["time"] for r in d3[0]["picks"]] == ["09:45"]

@@ -92,6 +92,10 @@ watch:                    # 장중 5분 감시 (python -m stock100 watch, 키움
       last_entry: "14:30"
       need_market_recover: true  # 시장꺾임·지수꺾임 뒤에는
       market_recover_pts: 10.0   #   상승비율이 그날 최저보다 10%p 이상 올라와야 매수 후보 (아니면 🟠 보류)
+      exhaust_window: 6          # ⚡ 매도소진→재유입 표시: 직전 30분(5분 × 6) 중
+      exhaust_dry_ratio: 0.5     #   가장 작은 5분 대금이 그날 평균의 절반 이하로 말랐다가
+      exhaust_spike_ratio: 2.5   #   매수 때 5분 대금이 그 최소의 2.5배 이상
+      exhaust_min_spike_eok: 5.0 #   그리고 5억 이상으로 터지면 표시
       manual:                 # 직접 지정 골목 — 그 종목은 항상 단골, 그 가격이 '직접 지정' 길목 (종목코드는 따옴표로)
         # "263860": [45300, 50500]                                   # 지니언스: 가격만
         # "263860": [{price: 45300, stop: 44000, target: 50200}]     # 손절·목표까지 직접

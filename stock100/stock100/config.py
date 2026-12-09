@@ -43,6 +43,9 @@ DEFAULTS = {
                             "first_entry": "09:10", "last_entry": "14:30",
                             # 시장꺾임·지수꺾임 뒤에는 상승비율이 그날 최저보다 10%p 이상 회복해야 매수 후보 (아니면 보류)
                             "need_market_recover": True, "market_recover_pts": 10.0,
+                            # 매도소진→재유입 표시: 직전 30분(6회) 중 최소 5분 대금 ≤ 그날 평균 × 0.5, 지금 ≥ 그 최소 × 2.5 & 5억↑
+                            "exhaust_window": 6, "exhaust_dry_ratio": 0.5, "exhaust_spike_ratio": 2.5,
+                            "exhaust_min_spike_eok": 5.0,
                             # 직접 지정 골목 {종목코드: [가격, ...] 또는 [{price, stop, target}, ...]}
                             "manual": {}},
               },
