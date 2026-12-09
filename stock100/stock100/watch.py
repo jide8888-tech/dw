@@ -128,7 +128,7 @@ def is_etf(name: str) -> bool:
 
 # ------------------------------------------------------------------ 신호 표시: 하락중반등 · 전일급등 · 시장강세/약세
 NEW_TAGS = ("하락중반등", "전일급등", "시장강세", "시장약세", "시장꺾임", "지수꺾임", "상한가",
-            "시장회복", "시장하락중")   # 다시 계산해 붙이는 표시 (뒤 둘 = ④ 길목 매수의 시장 조건)
+            "시장회복", "시장하락중", "매도소진")   # 다시 계산해 붙이는 표시 (뒤 셋 = ④ 길목 매수의 시장 조건·대금 흐름)
 LEADER_TAGS = ("주도주눌림", "최근급등재상승")                    # 최근 급등 이력(②) 종목: 신호 때 하락 중 / 상승 중
 
 
@@ -300,10 +300,12 @@ def retag(con, cfg, date=None) -> int:
             lead = leader_tags(_f(pct), r["code"] in leaders) if leaders is not None else []
             tags = ",".join(keep + lead + extra_tags(tg, _f(pct), surge_by[d].get(r["code"]), br) + turn_tags(tg, mst))
             if r["grp"] == "alley" and (table == "watch_outcomes" or r["kind"] in ("매수", "보류")):
-                from .alley import gate_from_state        # ④ 길목 매수: 시장 회복 뒤였나 / 하락 중이었나
-                gtag = gate_from_state(cfg, mst)[1]
-                if gtag:
-                    tags += ("," if tags else "") + gtag
+                from .alley import exhaustion_tag, gate_from_state, value_series
+                gtag = gate_from_state(cfg, mst)[1]           # ④ 길목 매수: 시장 회복 뒤였나 / 하락 중이었나
+                ex = exhaustion_tag(value_series(con, d, r["code"], hm), cfg)    # 대금이 말랐다가 터졌나
+                for t in (gtag, ex):
+                    if t:
+                        tags += ("," if tags else "") + t
             if table == "watch_outcomes":       # 신호 때 코스피·코스닥 (태그별성과 [지수] 구분)
                 if tags != (r["tags"] or "") or br != r["breadth"] or mst["kq"] != r["kq"] or mst["kp"] != r["kp"]:
                     con.execute("UPDATE watch_outcomes SET tags=?, breadth=?, kq=?, kp=? WHERE rowid=?",
@@ -979,7 +981,10 @@ TAG_CATS = [("테마동반", _has("테마동반")), ("급락반등", _has("급�
             ("[조합] 위 10%↑ & 지지 3%↓", lambda r: _room(10, 1e9)(r) and r.get("lv_dn") is not None and r["lv_dn"] <= 3),
             # ④ 길목 매수 후보: 시장 조건 (시장꺾임 뒤 상승비율이 최저보다 10%p 회복했나)
             ("[길목] 시장 회복 뒤", lambda r: r.get("grp") == "alley" and "시장하락중" not in (r.get("tags") or "")),
-            ("[길목] 시장 하락 중(보류)", lambda r: r.get("grp") == "alley" and "시장하락중" in (r.get("tags") or ""))]
+            ("[길목] 시장 하락 중(보류)", lambda r: r.get("grp") == "alley" and "시장하락중" in (r.get("tags") or "")),
+            # ④ 길목 매수 후보: 길목에 오기 전 5분 대금이 말랐다가 매수 때 크게 터졌나 (TJR 매도 소진 → 재유입)
+            ("[길목] 매도소진→재유입", lambda r: r.get("grp") == "alley" and "매도소진" in (r.get("tags") or "")),
+            ("[길목] 소진·재유입 없음", lambda r: r.get("grp") == "alley" and "매도소진" not in (r.get("tags") or ""))]
 
 
 def write_excel(cfg, con, date, unis: dict, path):

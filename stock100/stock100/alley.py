@@ -39,7 +39,43 @@ def acfg(cfg) -> dict:
             "bounce": float(a.get("bounce_pct", 0.5)) / 100, "min_val": float(a.get("min_value_eok", 1.0)) * 1e8,
             "first": a.get("first_entry", "09:10"), "last": a.get("last_entry", "14:30"),
             "level_days": int(a.get("level_days", 60)),
-            "need_recover": bool(a.get("need_market_recover", True)), "recover": float(a.get("market_recover_pts", 10.0))}
+            "need_recover": bool(a.get("need_market_recover", True)), "recover": float(a.get("market_recover_pts", 10.0)),
+            "ex_win": int(a.get("exhaust_window", 6)), "ex_dry": float(a.get("exhaust_dry_ratio", 0.5)),
+            "ex_spike": float(a.get("exhaust_spike_ratio", 2.5)), "ex_min": float(a.get("exhaust_min_spike_eok", 5.0)) * 1e8}
+
+
+def _eok(v) -> str:
+    return f"{v / 1e8:.1f}억" if v < 10e8 else f"{v / 1e8:.0f}억"
+
+
+def exhaustion_tag(series, cfg) -> str | None:
+    """매도소진→재유입: 길목에 닿기 전 5분 거래대금이 말랐다가(소진) 지금 크게 터짐(재유입) — TJR '매도 소진 후 전환'.
+    series = 그날 그 종목의 [(시각, 5분 거래대금 원)] 시각 순, 마지막이 지금.
+      소진  : 직전 30분(6회) 중 가장 작은 5분 대금 ≤ 그날 그 전까지 평균 × 0.5
+      재유입: 지금 5분 대금 ≥ 그 가장 작은 값 × 2.5 이고 5억 이상
+    지니언스 12-07 09:35 (47억→138억), 12-09 13:50 (17억→107억) 같은 모양"""
+    a = acfg(cfg)
+    vals = [(t, v) for t, v in series if v is not None]
+    if len(vals) < 4 or not series or vals[-1][0] != series[-1][0]:
+        return None
+    now = vals[-1][1]
+    prior = vals[:-1]
+    window = prior[-a["ex_win"]:]
+    base = [v for _, v in prior if v > 0]
+    if not base or not window:
+        return None
+    avg = sum(base) / len(base)
+    dry = min(v for _, v in window)
+    if dry <= a["ex_dry"] * avg and now >= a["ex_spike"] * max(dry, 1e6) and now >= a["ex_min"]:
+        return f"매도소진→재유입({_eok(max(dry, 0))}→{_eok(now)})"
+    return None
+
+
+def value_series(con, date, code, upto, include=True) -> list:
+    """그날 ④ 길목 5분 시세에 저장된 그 종목의 [(시각, 5분 거래대금)] (upto 까지)"""
+    op = "<=" if include else "<"
+    return [(r[0], r[1]) for r in con.execute(f"SELECT time, d_value FROM watch_ticks2 WHERE date=? AND grp=? AND code=? "
+                                              f"AND time{op}? ORDER BY time", (iso(date), GRP, code, upto))]
 
 
 def manual_levels(cfg) -> dict[str, list[dict]]:
@@ -227,6 +263,11 @@ class AlleyWatcher:
                             st.update(stop=stop, target=lv.get("target") or self._target(code, px), gate=gtag)
                 if kind:
                     tag = _level_tag(lv) + (f",{st['gate']}" if kind in ("매수", "보류") and st.get("gate") else "")
+                    if kind in ("매수", "보류"):              # 길목에 오기 전 대금이 말랐다가 지금 터졌나
+                        ex = exhaustion_tag(value_series(self.con, self.date, code, hm, include=False) + [(hm, d_val)],
+                                            self.cfg)
+                        if ex:
+                            tag += f",{ex}"
                     qty = amount = 0
                     if kind in ("매수", "보류"):              # 보류도 성과는 기록 (규칙 D 와 D2 비교)
                         qty = int(math.floor(float(w["cash"]) * w["buy_ratio"] / px))
@@ -312,12 +353,14 @@ def print_tick(cfg, res):
         elif s["kind"] == "이탈":
             print(f"   ⚪ 길목 이탈 {s['name']} {s['price']:,.0f}원 < {lv['price']:,.0f}원 -{acfg(cfg)['brk'] * 100:g}%")
         elif s["kind"] == "보류":
+            why = next((t for t in s["tags"].split(",") if t.startswith("시장하락중")), "시장 하락 중")
             print(f"   🟠 매수 보류 {s['name']}({s['code']}) {s['price']:,.0f}원 · 길목 {lv['price']:,.0f}원 반등이지만 "
-                  f"{s['tags'].split(',')[-1]} → 상승비율이 최저보다 {acfg(cfg)['recover']:g}%p 오르면 다시 봄")
+                  f"{why} → 상승비율이 최저보다 {acfg(cfg)['recover']:g}%p 오르면 다시 봄")
         else:
             tgt = f"{s['target']:,.0f}원 ({(s['target'] / s['price'] - 1) * 100:+.1f}%)" if s.get("target") else "없음"
             print(f"   🟢 매수 후보 {s['name']}({s['code']}) {s['price']:,.0f}원 {s['pct']:+.2f}% · 길목 {lv['price']:,.0f}원"
-                  f"({lv['kind']}) · 저점 {s['low']:,.0f} 에서 반등 · 5분 대금 {(s['d_value'] or 0) / 1e8:+.1f}억\n"
+                  f"({lv['kind']}) · 저점 {s['low']:,.0f} 에서 반등 · 5분 대금 {(s['d_value'] or 0) / 1e8:+.1f}억"
+                  + "".join(f"  ⚡ {t}" for t in s["tags"].split(",") if t.startswith("매도소진")) + "\n"
                   f"     → 손절 {s['stop']:,.0f}원 ({(s['stop'] / s['price'] - 1) * 100:+.1f}%) · 목표 {tgt} · "
                   f"보유금 {w['buy_ratio'] * 100:.0f}% {s['qty']:,}주 (모의)")
 
