@@ -24,7 +24,7 @@ import time as _time
 import numpy as np
 import pandas as pd
 
-from .util import iso, to_date
+from .util import iso, split_tags, to_date
 
 GROUPS = ["live", "expected", "history", "alley"]     # alley = ④ 길목 감시 (alley.py)
 UNI_COLS = ["code", "name", "rank", "reason"]
@@ -284,7 +284,7 @@ def retag(con, cfg, date=None) -> int:
             if d not in lead_by:
                 lead_by[d] = leaders_on(con, d)
             leaders = lead_by[d]        # None 이면 그날 ② 기록이 없어 주도주눌림·최근급등재상승은 그대로 둠
-            keep = [x for x in (r["tags"] or "").split(",") if x and not x.startswith(NEW_TAGS)
+            keep = [x for x in split_tags(r["tags"]) if x and not x.startswith(NEW_TAGS)
                     and not (redo_theme and x.startswith("테마동반"))
                     and not (leaders is not None and x.startswith(LEADER_TAGS))]
             if redo_theme:          # 그 시각까지 최근 15분 안의 신호 종목(모든 그룹·주목 포함)으로 다시 계산
@@ -842,7 +842,7 @@ def print_tick(cfg, res):
                + (f"5분 상승 {(_f(s.get('d_ret')) or 0):+.2f}%" if s.get("mode") == "ret"
                   else f"등락 {(_f(s['d_pct']) or 0):+.2f}%p") + f" · {rk}")
         if s.get("tags"):
-            msg += "  [" + "] [".join(s["tags"].split(",")) + "]"
+            msg += "  [" + "] [".join(split_tags(s["tags"])) + "]"
         if s["kind"] == "매수":
             msg += (f"\n     → 보유금 {w['buy_ratio'] * 100:.0f}% 매수 제안: {s['qty']:,}주 ({s['amount']:,.0f}원)")
         print(msg)
