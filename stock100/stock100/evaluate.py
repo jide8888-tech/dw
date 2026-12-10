@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import datetime as dt
 
-from .util import iso
+from .util import iso, split_tags
 
 
 def _hm(t: str) -> dt.datetime:
@@ -173,7 +173,7 @@ def evaluate(con, cfg, date=None) -> list[dict]:
     cond, args = ("WHERE date=?", (iso(date),)) if date else ("", ())
     rows = []
     for o in con.execute(f"SELECT * FROM watch_outcomes {cond} ORDER BY date, time", args).fetchall():
-        if not o["entry"] or "상한가" in (o["tags"] or "").split(","):    # 상한가 신호는 살 수 없음
+        if not o["entry"] or "상한가" in split_tags(o["tags"]):    # 상한가 신호는 살 수 없음
             continue
         pts, src = price_path(con, o, x["end"])
         e = o["entry"]

@@ -69,3 +69,13 @@ def fmt_eok(won) -> str:
         return f"{int(won) / 1e8:,.0f}억"
     except (TypeError, ValueError):
         return "-"
+
+
+# 신호 표시(tags)는 쉼표로 이어 저장한다. 괄호 안 쉼표와 '7,854' 같은 숫자 쉼표에서는 나누지 않는다.
+_TAG_SPLIT = re.compile(r",(?![^(]*\))(?!\d{3}(?!\d))")
+_OLD_GATE_PIECE = re.compile(r", 최저 \d+\)(?=,|$)")     # 예전 '시장하락중(76, 최저 78)' 이 쪼개져 남은 조각
+
+
+def split_tags(tags) -> list[str]:
+    """'길목 7,854(매물대),시장꺾임(88→69),지수꺾임(코스닥 -2.1%p)' → ['길목 7,854(매물대)', '시장꺾임(88→69)', ...]"""
+    return [t for t in _TAG_SPLIT.split(_OLD_GATE_PIECE.sub("", tags or "")) if t.strip()]

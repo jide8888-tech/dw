@@ -25,7 +25,7 @@ import re
 import pandas as pd
 
 from . import levels
-from .util import iso, to_date
+from .util import iso, split_tags, to_date
 
 GRP = "alley"
 
@@ -111,7 +111,7 @@ def gate_from_state(cfg, st) -> tuple[bool, str]:
         return True, ""
     if br >= low + a["recover"]:
         return True, f"시장회복({low:.0f}→{br:.0f})"
-    return False, f"시장하락중({br:.0f}, 최저 {low:.0f})"
+    return False, f"시장하락중({br:.0f}·최저 {low:.0f})"
 
 
 def regulars(con, cfg, today, since, leaders: dict | None = None) -> list[dict]:
@@ -353,14 +353,14 @@ def print_tick(cfg, res):
         elif s["kind"] == "이탈":
             print(f"   ⚪ 길목 이탈 {s['name']} {s['price']:,.0f}원 < {lv['price']:,.0f}원 -{acfg(cfg)['brk'] * 100:g}%")
         elif s["kind"] == "보류":
-            why = next((t for t in s["tags"].split(",") if t.startswith("시장하락중")), "시장 하락 중")
+            why = next((t for t in split_tags(s["tags"]) if t.startswith("시장하락중")), "시장 하락 중")
             print(f"   🟠 매수 보류 {s['name']}({s['code']}) {s['price']:,.0f}원 · 길목 {lv['price']:,.0f}원 반등이지만 "
                   f"{why} → 상승비율이 최저보다 {acfg(cfg)['recover']:g}%p 오르면 다시 봄")
         else:
             tgt = f"{s['target']:,.0f}원 ({(s['target'] / s['price'] - 1) * 100:+.1f}%)" if s.get("target") else "없음"
             print(f"   🟢 매수 후보 {s['name']}({s['code']}) {s['price']:,.0f}원 {s['pct']:+.2f}% · 길목 {lv['price']:,.0f}원"
                   f"({lv['kind']}) · 저점 {s['low']:,.0f} 에서 반등 · 5분 대금 {(s['d_value'] or 0) / 1e8:+.1f}억"
-                  + "".join(f"  ⚡ {t}" for t in s["tags"].split(",") if t.startswith("매도소진")) + "\n"
+                  + "".join(f"  ⚡ {t}" for t in split_tags(s["tags"]) if t.startswith("매도소진")) + "\n"
                   f"     → 손절 {s['stop']:,.0f}원 ({(s['stop'] / s['price'] - 1) * 100:+.1f}%) · 목표 {tgt} · "
                   f"보유금 {w['buy_ratio'] * 100:.0f}% {s['qty']:,}주 (모의)")
 

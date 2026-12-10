@@ -1275,13 +1275,14 @@ def test_alley_manual_levels_and_market_gate(tmp_path, monkeypatch):
         r = aw.tick(dt.datetime.combine(today, dt.time(int(hm[:2]), int(hm[3:]))))
         events += [(hm, s["kind"], s["tags"]) for s in r["signals"]]
     assert events == [("09:20", "주목", "길목 45,300(직접 지정)"),
-                      ("09:30", "보류", "길목 45,300(직접 지정),시장하락중(64, 최저 64)"),
+                      ("09:30", "보류", "길목 45,300(직접 지정),시장하락중(64·최저 64)"),
                       ("10:30", "매수", "길목 45,300(직접 지정),시장회복(44→56)")]
     rows = {r["time"]: dict(r) for r in con.execute("SELECT * FROM watch_outcomes WHERE grp='alley'")}
     assert (rows["10:30"]["alley_stop"], rows["10:30"]["alley_target"]) == (44000.0, 50200.0)   # 직접 지정 손절·목표
     watch.retag(con, cfg)                                          # 저장된 시장 흐름으로 다시 계산해도 같은 표시
     tags = {r["time"]: r["tags"] for r in con.execute("SELECT time, tags FROM watch_outcomes WHERE grp='alley'")}
-    assert "시장하락중(64, 최저 64)" in tags["09:30"] and "시장회복(44→56)" in tags["10:30"]
+    assert "시장하락중(64·최저 64)" in tags["09:30"] and "시장회복(44→56)" in tags["10:30"]
+    assert watch.retag(con, cfg) == 0                         # 다시 돌려도 그대로 (쉼표 조각이 쌓이지 않음)
     ev = evaluate.evaluate(con, cfg)
     res = sim.simulate(ev, cfg)
     pk = {dd["rule"].split()[0]: [r["time"] for r in dd["picks"]] for dd in res["daily"]}
@@ -1339,3 +1340,20 @@ def test_alley_exhaustion_then_inflow_tag(tmp_path, monkeypatch):
     res = sim.simulate(evaluate.evaluate(con, cfg), cfg)
     d3 = [dd for dd in res["daily"] if dd["rule"].startswith("D3")]
     assert [r["time"] for r in d3[0]["picks"]] == ["09:45"]
+
+
+def test_tag_split_keeps_number_and_paren_commas(tmp_path, monkeypatch):
+    """표시 문자열: '7,854' 숫자 쉼표·괄호 안 쉼표에서 나누지 않음, 예전 '시장하락중(76, 최저 78)' 조각은 정리 (12-10 엑셀에서 발견)"""
+    from stock100 import watch
+    from stock100.util import split_tags
+    assert split_tags("길목 187,696(매물대),테마동반(AI: 가·나),시장꺾임(88→69),지수꺾임(코스닥 -2.1%p)") == [
+        "길목 187,696(매물대)", "테마동반(AI: 가·나)", "시장꺾임(88→69)", "지수꺾임(코스닥 -2.1%p)"]
+    assert split_tags("길목 7,854(매물대), 최저 78),최근급등재상승, 최저 78),시장하락중(76, 최저 78)") == [
+        "길목 7,854(매물대)", "최근급등재상승", "시장하락중(76"]
+    cfg, con = _watch_env(tmp_path, monkeypatch)
+    con.execute("INSERT INTO watch_outcomes (date, grp, time, code, name, entry, qty, rmax, tags) VALUES "
+                "('2026-12-10','alley','09:45','A','하나에어로',8000,10,0,'길목 7,854(매물대), 최저 78),최근급등재상승, 최저 78)')")
+    con.commit()
+    watch.retag(con, cfg)
+    assert con.execute("SELECT tags FROM watch_outcomes").fetchone()[0] == "길목 7,854(매물대),최근급등재상승"
+    assert watch.retag(con, cfg) == 0
