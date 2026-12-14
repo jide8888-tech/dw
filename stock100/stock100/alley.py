@@ -456,6 +456,47 @@ def print_tick(cfg, res):
                   f"보유금 {w['buy_ratio'] * 100:.0f}% {s['qty']:,}주 (모의)")
 
 
+def _level_kind(tags) -> str | None:
+    m = re.search(r"길목 [\d,.]+\(([^)]*)\)", tags or "")
+    return m.group(1) if m else None
+
+
+def write_history_sheet(wb, cfg, ev_all: list[dict], sheet_fn):
+    """엑셀 '길목매수기록' 시트: 지금까지 ④ 길목 매수 후보·보류 전부 (최근 날짜부터) — 어느 날 어느 종목이 🔁 털고회복·
+    ⚡ 매도소진이었고 결과가 어땠는지 한눈에. ev_all = evaluate.evaluate(con, cfg) (전체 기간)"""
+    from openpyxl.styles import PatternFill
+    from .evaluate import exit_cfg
+    rows = sorted((r for r in ev_all if r.get("grp") == GRP), key=lambda r: (r["date"], r["time"]), reverse=True)
+    if not rows:
+        return
+    hold_sl = exit_cfg(cfg)["hold_sl"]
+    ws = sheet_fn(wb, "길목매수기록",
+                  ["날짜", "시각", "종목명", "코드", "구분", "매수가", "길목", "길목 종류", "길목 위(%)", "손절", "목표",
+                   "시장 상승비율(%)", "털고회복", "매도소진→재유입", "최고 상승(%)", "최고 시각", "최대 하락(%)", "먼저 온 것",
+                   f"-{hold_sl:g}% 손절 + 종가 보유(%)", "길목 손절·목표(%)", "종가 보유(%)", "태그"],
+                  [11, 7, 16, 9, 18, 10, 10, 18, 10, 10, 10, 12, 26, 24, 11, 9, 11, 10, 14, 13, 11, 60])
+    SHAKE = PatternFill("solid", fgColor="C6EFCE")
+    first = lambda tags, key: next((t for t in split_tags(tags) if t.startswith(key)), None)
+    res = lambda r, k: (r["strat"].get(k) or (None,))[0]
+    for r in rows:
+        tags = r.get("tags") or ""
+        gate = first(tags, "시장하락중")
+        kind = ("매수 보류(시장약세)" if gate and "(약세" in gate else "매수 보류(꺾임 뒤)" if gate else "매수 후보")
+        lv = r.get("alley_level") or _tag_price(tags)
+        ws.append([r["date"], r["time"], r["name"], r["code"], kind, r["entry"], lv, _level_kind(tags),
+                   round((r["entry"] / lv - 1) * 100, 2) if lv and r["entry"] else None,
+                   r.get("alley_stop"), r.get("alley_target"), r.get("breadth"),
+                   first(tags, "털고회복"), first(tags, "매도소진"), r.get("up"), r.get("up_time"), r.get("down"),
+                   r.get("first"), res(r, "stopclose"), res(r, "alley"), res(r, "close"), tags])
+        if first(tags, "털고회복"):
+            for c in ws[ws.max_row]:
+                c.fill = SHAKE
+    ws.append([])
+    ws.append([f"④ 길목 매수 후보와 보류 전부 (최근 날짜부터 {len(rows)}건). 초록 줄 = 🔁 털고회복 (매수 직전 1분봉이 길목 아래를 "
+               f"털고 거래량 터지며 돌아옴). 길목 위(%) = 매수가가 길목보다 얼마나 위였나. 보류도 그때 샀다면의 결과를 기록. "
+               f"모아 보기는 '태그별성과'의 [길목] 구분."])
+
+
 def write_sheet(wb, cfg, con, date, sheet_fn):
     """엑셀 '길목' 시트: 단골 종목·길목 가격·지금 위치·오늘 상태"""
     d = iso(date)

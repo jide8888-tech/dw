@@ -1290,6 +1290,8 @@ def test_alley_manual_levels_and_market_gate(tmp_path, monkeypatch):
     p = watch.write_excel(cfg, con, today, {"alley": aw.uni}, tmp_path / "w.xlsx")
     st = {r[1]: r[8] for r in openpyxl.load_workbook(p)["길목"].iter_rows(min_row=2, values_only=True) if r and r[1]}
     assert st["263860"].endswith("09:20 도착 → 09:30 매수 보류(시장 하락 중) → 10:30 매수 후보")
+    hist = {r[1]: r[4] for r in openpyxl.load_workbook(p)["길목매수기록"].iter_rows(min_row=2, values_only=True) if r and r[1]}
+    assert hist == {"10:30": "매수 후보", "09:30": "매수 보류(꺾임 뒤)"}
 
 
 def test_alley_weak_market_hold(tmp_path, monkeypatch):
@@ -1348,6 +1350,9 @@ def test_alley_weak_market_hold(tmp_path, monkeypatch):
             if x and x[0] == "④길목" and x[1] == "누적"}
     assert cats["[길목] 시장 하락 중(보류)"] == 1 and cats["[길목] 보류: 시장약세"] == 1
     assert cats["[길목] 보류: 꺾임 뒤 회복 전"] == 0 and cats["[길목] 시장 회복 뒤"] == 1
+    hist = [r for r in openpyxl.load_workbook(p)["길목매수기록"].iter_rows(min_row=2, values_only=True) if r and r[1]]
+    assert [(r[1], r[4]) for r in hist] == [("10:00", "매수 후보"), ("09:30", "매수 보류(시장약세)")]   # 최근 것부터
+    assert hist[0][5:12] == (46000, 45300, "직접 지정", round((46000 / 45300 - 1) * 100, 2), 44000, 50200, 45)
 
 
 def test_alley_exhaustion_then_inflow_tag(tmp_path, monkeypatch):
@@ -1481,6 +1486,9 @@ def test_alley_shakeout_then_recover_tag(tmp_path, monkeypatch):
     cats = {x[2]: x[3] for x in openpyxl.load_workbook(p)["태그별성과"].iter_rows(min_row=2, values_only=True)
             if x and x[0] == "④길목" and x[1] == "누적"}
     assert cats["[길목] 털고 회복"] == 1 and cats["[길목] 털기 없음"] == 0
+    ws = openpyxl.load_workbook(p)["길목매수기록"]                   # 어느 날 어느 종목이 털고회복이었나
+    assert [c.value for c in ws[2]][:5] == ["2026-12-14", "09:45", "263860", "263860", "매수 후보"]   # 이름 없는 직접 지정 → 코드
+    assert ws.cell(2, 13).value == "털고회복(09:41 -0.7%·거래량 4.0배)" and ws.cell(2, 13).fill.fgColor.rgb.endswith("C6EFCE")
 
 
 def test_tag_split_keeps_number_and_paren_commas(tmp_path, monkeypatch):
