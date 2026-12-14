@@ -11,6 +11,10 @@
   🟠 매수 보류   : 반등 조건은 됐지만 시장이 꺾인 뒤(시장꺾임·지수꺾임) 아직 회복 전 — 상승비율이 그날 최저보다
                   10%p 이상 올라와야 매수 후보 (TJR: 시장 동반 하락은 시장이 돌아서야 반등. 12-07: 하락 중 매수 한진칼 -4.3%,
                   회복 뒤 에이엘로봇 +4.3%). 보류도 성과는 기록해 규칙 D(전부) 와 D2(시장 회복 뒤만) 를 비교한다.
+  ⚡ 매도소진→재유입: 길목에 오기 전 5분 대금이 말랐다가 매수 때 크게 터짐
+  🔁 털고회복   : 매수 직전 20분 안에 1분봉 저가가 길목 아래(-0.2%~-3%)를 찍고(손절·매수잔량 털기) 5분 안에 종가가
+                  길목 위로 돌아왔고, 그때 1분 거래량이 그 전 30분 중간값의 2배↑ (호가창 '매수잔량 한방에 털리고 재상승'의
+                  1분봉 흔적). 장중엔 매수·보류 때 그 종목 1분봉을 받아 바로 붙이고, 저녁 리포트 때 받아 둔 1분봉으로 다시 계산
 직접 지정 골목: config watch.groups.alley.manual 에 종목코드: [가격, ...] 또는 [{price, stop, target}, ...] 를 적으면
 그 종목은 항상 단골이 되고 그 가격이 '직접 지정' 길목이 된다 (손절·목표를 적으면 그 값을 쓴다).
 매수 후보는 ①② 와 똑같이 성과(30분·1시간·종가, 매도 방법별)를 기록하고, '하루2회시뮬레이션' 규칙 D 로 비교한다.
@@ -21,6 +25,7 @@ from __future__ import annotations
 import datetime as dt
 import math
 import re
+import statistics
 
 import pandas as pd
 
@@ -41,7 +46,10 @@ def acfg(cfg) -> dict:
             "level_days": int(a.get("level_days", 60)),
             "need_recover": bool(a.get("need_market_recover", True)), "recover": float(a.get("market_recover_pts", 10.0)),
             "ex_win": int(a.get("exhaust_window", 6)), "ex_dry": float(a.get("exhaust_dry_ratio", 0.5)),
-            "ex_spike": float(a.get("exhaust_spike_ratio", 2.5)), "ex_min": float(a.get("exhaust_min_spike_eok", 5.0)) * 1e8}
+            "ex_spike": float(a.get("exhaust_spike_ratio", 2.5)), "ex_min": float(a.get("exhaust_min_spike_eok", 5.0)) * 1e8,
+            "sh_win": int(a.get("shake_window_min", 20)), "sh_min": float(a.get("shake_min_pct", 0.2)),
+            "sh_max": float(a.get("shake_max_pct", 3.0)), "sh_rec": int(a.get("shake_recover_min", 5)),
+            "sh_vol": float(a.get("shake_volume_ratio", 2.0)), "sh_live": bool(a.get("shake_live", True))}
 
 
 def _eok(v) -> str:
@@ -76,6 +84,56 @@ def value_series(con, date, code, upto, include=True) -> list:
     op = "<=" if include else "<"
     return [(r[0], r[1]) for r in con.execute(f"SELECT time, d_value FROM watch_ticks2 WHERE date=? AND grp=? AND code=? "
                                               f"AND time{op}? ORDER BY time", (iso(date), GRP, code, upto))]
+
+
+def _plus(hm: str, minutes: int) -> str:
+    return (dt.datetime.strptime(hm, "%H:%M") + dt.timedelta(minutes=minutes)).strftime("%H:%M")
+
+
+def shakeout_tag(bars, level, hm, cfg) -> str | None:
+    """털고회복: 호가창의 '매수잔량이 한방에 털리고 재상승' 을 1분봉으로 본 흔적 (TJR 유동성 털기 → 회복).
+    bars = 그날 그 종목 1분봉 [(시각 'HH:MM', 저가, 종가, 거래량)] 시각 순. 신호 시각(hm) 이후 봉은 보지 않는다.
+      털기 : 신호 전 20분 안 1분봉 중 가장 낮은 저가가 길목보다 0.2%~3% 아래 (그 아래 손절·매수잔량이 체결됨)
+      회복 : 그 봉부터 5분 안에 종가가 길목 이상으로 돌아오고, 신호 직전 봉 종가도 길목 이상
+      거래 : 털기~회복 사이 1분 거래량 최대가 털기 전 30분 1분 거래량 중간값의 2배 이상 (억지로 판 물량을 누가 받아 감)
+    예) 털고회복(09:42 -0.8%·거래량 3.1배)"""
+    a = acfg(cfg)
+    if not level or not hm:
+        return None
+    bars = [b for b in bars if b[0] < hm and None not in b[:4]]
+    since = _plus(hm, -a["sh_win"])
+    win = [i for i, b in enumerate(bars) if b[0] >= since]
+    if not win:
+        return None
+    i = min(win, key=lambda k: (bars[k][1], k))            # 털린 봉 = 창 안 가장 낮은 저가 (같으면 먼저 것)
+    t, lo = bars[i][0], float(bars[i][1])
+    depth = (lo / level - 1) * 100
+    if not -a["sh_max"] <= depth <= -a["sh_min"]:
+        return None
+    lim = _plus(t, a["sh_rec"])
+    rec = None
+    for k in range(i, len(bars)):
+        if bars[k][0] > lim:
+            break
+        if bars[k][2] >= level:
+            rec = k
+            break
+    if rec is None or bars[-1][2] < level:
+        return None
+    base = [float(b[3]) for b in bars[max(0, i - 30):i] if b[3] and b[3] > 0]
+    if len(base) < 3:
+        return None
+    med = statistics.median(base)
+    burst = max(float(b[3] or 0) for b in bars[i:rec + 1])
+    if med <= 0 or burst < a["sh_vol"] * med:
+        return None
+    return f"털고회복({t} {depth:+.1f}%·거래량 {burst / med:.1f}배)"
+
+
+def minute_rows(con, date, code, upto) -> list:
+    """저녁에 받아 둔 그 종목 1분봉 [(시각, 저가, 종가, 거래량)] (upto 전까지)"""
+    return [tuple(r) for r in con.execute("SELECT time, low, close, volume FROM minute_bars WHERE date=? AND code=? "
+                                          "AND time<? ORDER BY time", (iso(date), code, upto))]
 
 
 def manual_levels(cfg) -> dict[str, list[dict]]:
@@ -156,8 +214,10 @@ def _tag_price(tags) -> float | None:
 class AlleyWatcher:
     grp = GRP
 
-    def __init__(self, cfg, con, feed, stocks: list[dict], levels_by: dict, resist_by: dict, date, now=None):
+    def __init__(self, cfg, con, feed, stocks: list[dict], levels_by: dict, resist_by: dict, date, now=None, src=None):
         self.cfg, self.con, self.feed, self.w = cfg, con, feed, cfg["watch"]
+        self.src = src
+        self._bars: dict[tuple[str, str], list] = {}
         self.a = acfg(cfg)
         self.date = iso(date)
         self.stocks = [s for s in stocks if levels_by.get(s["code"])]
@@ -207,6 +267,21 @@ class AlleyWatcher:
     def _market(self, hm) -> dict:
         from .watch import market_series, market_state
         return market_state(market_series(self.con, self.date, (self.w.get("start", "09:00"),)), hm)
+
+    def _live_bars(self, code, hm) -> list:
+        """매수·보류 순간 그 종목의 오늘 1분봉 (키움 ka10080, 한 회차에 종목당 한 번). 못 받으면 []"""
+        key = (code, hm)
+        if key not in self._bars:
+            k = getattr(self.src, "kiwoom", None) or (self.src if hasattr(self.src, "minute_bars") else None)
+            rows = []
+            if self.a["sh_live"] and k is not None and hasattr(k, "minute_bars"):
+                try:
+                    df = k.minute_bars(code, self.date)
+                    rows = [(r.time, r.low, r.close, r.volume) for r in df.sort_values("time").itertuples()]
+                except Exception:
+                    rows = []
+            self._bars[key] = rows
+        return self._bars[key]
 
     def _target(self, code, px):
         above = [v for v in self.resist.get(code, []) if v > px * 1.005]
@@ -268,6 +343,9 @@ class AlleyWatcher:
                                             self.cfg)
                         if ex:
                             tag += f",{ex}"
+                        sh = shakeout_tag(self._live_bars(code, hm), L, hm, self.cfg)   # 길목 아래 털고 돌아왔나
+                        if sh:
+                            tag += f",{sh}"
                     qty = amount = 0
                     if kind in ("매수", "보류"):              # 보류도 성과는 기록 (규칙 D 와 D2 비교)
                         qty = int(math.floor(float(w["cash"]) * w["buy_ratio"] / px))
@@ -330,7 +408,7 @@ def build(cfg, con, src, tf, today, since, leaders: dict | None = None, quiet=Fa
                         [(iso(today), s["code"], s["name"], lv["price"], lv["kind"], lv["touches"], s["why"])
                          for lv in lvs])
     con.commit()
-    aw = AlleyWatcher(cfg, con, tf, stocks, lv_by, res_by, today)
+    aw = AlleyWatcher(cfg, con, tf, stocks, lv_by, res_by, today, src=src)
     if not quiet:
         print(f"[감시] ④길목: 단골 {len(stocks)}종목 중 길목이 있는 {len(aw.codes)}종목 감시 (일봉 {n}종목 새로 받음)")
         for s in aw.stocks[:10]:
@@ -360,7 +438,8 @@ def print_tick(cfg, res):
             tgt = f"{s['target']:,.0f}원 ({(s['target'] / s['price'] - 1) * 100:+.1f}%)" if s.get("target") else "없음"
             print(f"   🟢 매수 후보 {s['name']}({s['code']}) {s['price']:,.0f}원 {s['pct']:+.2f}% · 길목 {lv['price']:,.0f}원"
                   f"({lv['kind']}) · 저점 {s['low']:,.0f} 에서 반등 · 5분 대금 {(s['d_value'] or 0) / 1e8:+.1f}억"
-                  + "".join(f"  ⚡ {t}" for t in split_tags(s["tags"]) if t.startswith("매도소진")) + "\n"
+                  + "".join(f"  ⚡ {t}" for t in split_tags(s["tags"]) if t.startswith("매도소진"))
+                  + "".join(f"  🔁 {t}" for t in split_tags(s["tags"]) if t.startswith("털고회복")) + "\n"
                   f"     → 손절 {s['stop']:,.0f}원 ({(s['stop'] / s['price'] - 1) * 100:+.1f}%) · 목표 {tgt} · "
                   f"보유금 {w['buy_ratio'] * 100:.0f}% {s['qty']:,}주 (모의)")
 

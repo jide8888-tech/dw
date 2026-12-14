@@ -1342,6 +1342,89 @@ def test_alley_exhaustion_then_inflow_tag(tmp_path, monkeypatch):
     assert [r["time"] for r in d3[0]["picks"]] == ["09:45"]
 
 
+def test_alley_shakeout_then_recover_tag(tmp_path, monkeypatch):
+    """🔁 털고회복: 매수 직전 20분 안 1분봉 저가가 길목 -0.2~-3% 를 찍고 5분 안에 종가로 회복, 그 사이 1분 거래량이
+    그 전 30분 중간값의 2배↑ (호가창 '매수잔량 한방에 털리고 재상승'). 신호 시각 봉은 보지 않음 (미래 정보 없음)"""
+    import openpyxl
+    import pandas as pd
+    from stock100 import alley, watch
+    from stock100.util import iso
+    cfg, con = _watch_env(tmp_path, monkeypatch, {"watch": {"groups": {"alley": {"manual": {"263860": [10000]}}}}})
+
+    def day(sweep_low=9930, sweep_vol=4000, rec_close=10010, last_close=10100, sweep_t="09:41", rec_vol=2500):
+        bars = [(f"09:{m:02d}", 10150, 10200, 1000) for m in range(0, 45)]
+        i = int(sweep_t[3:])
+        bars[i] = (sweep_t, sweep_low, 9980, sweep_vol)
+        bars[i + 1] = (bars[i + 1][0], min(10000, sweep_low + 60), rec_close, rec_vol)
+        for k in range(i + 2, 45):
+            bars[k] = (bars[k][0], 10040, last_close, 1200)
+        return bars
+
+    tag = lambda bars, hm="09:45": alley.shakeout_tag(bars, 10000, hm, cfg)
+    assert tag(day()) == "털고회복(09:41 -0.7%·거래량 4.0배)"
+    assert tag(day(sweep_low=9990)) is None                      # -0.1%: 길목에 닿기만 함 → 털기 아님
+    assert tag(day(sweep_low=9650)) is None                      # -3.5%: 너무 깊음 → 진짜 이탈
+    assert tag(day(sweep_vol=1500, rec_vol=1800)) is None        # 거래량 1.8배 → 털린 물량이 없음
+    assert tag(day(rec_close=9990, last_close=9995)) is None     # 길목 위로 못 돌아옴
+    late = day(rec_close=9990)                                   # 09:42 회복 실패 → 09:47 에야 길목 위 (5분 넘음)
+    late[43:45] = [("09:43", 9970, 9990, 1200), ("09:44", 9970, 9990, 1200)]
+    late += [("09:45", 9980, 9995, 900), ("09:46", 9980, 9995, 900), ("09:47", 9990, 10020, 900)]
+    assert tag(late, "09:50") is None
+    assert tag(day(last_close=9990)) is None                     # 신호 직전 다시 길목 아래
+    assert tag(day(sweep_t="09:43"), "09:43") is None            # 신호 시각 이후 봉은 안 봄
+    assert tag(day(), "10:10") is None                           # 20분보다 전에 털림
+
+    # 장중: 길목 10,000 에 내려와(09:35 도착) 09:45 반등 매수 → 그 순간 1분봉을 받아 🔁 표시
+    today = dt.date(2026, 12, 14)
+    bars = day()
+
+    class Feed:
+        cur = {}
+
+        def quotes(self, codes):
+            return pd.DataFrame([{"code": c, "name": "지니언스", "price": p, "pct": 0.0, "value": v, "strength": None}
+                                 for c, (p, v) in self.cur.items() if c in codes])
+
+    class Src:
+        calls = 0
+
+        def ohlcv(self, code, start, end):
+            return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+
+        def minute_bars(self, code, date):
+            Src.calls += 1
+            return pd.DataFrame([{"time": t, "open": c, "high": c, "low": lo, "close": c, "volume": v}
+                                 for t, lo, c, v in bars])
+
+    feed = Feed()
+    aw = alley.build(cfg, con, Src(), feed, today, dt.date(2026, 11, 20), quiet=True)
+    got = []
+    for i, (hm, px) in enumerate((("09:15", 10600), ("09:20", 10300), ("09:25", 10200), ("09:30", 10150),
+                                  ("09:35", 10080), ("09:40", 10020), ("09:45", 10120), ("10:00", 10400))):
+        feed.cur = {"263860": (px, (i + 1) * 10e8)}
+        got += [(hm, s["kind"], s["tags"]) for s in aw.tick(dt.datetime.combine(today, dt.time(int(hm[:2]), int(hm[3:]))))["signals"]]
+    assert got == [("09:35", "주목", "길목 10,000(직접 지정)"),
+                   ("09:45", "매수", "길목 10,000(직접 지정),털고회복(09:41 -0.7%·거래량 4.0배)")]
+    assert Src.calls == 1                                        # 매수·보류 때만 1분봉을 받음
+
+    # 저녁: 받아 둔 1분봉으로 다시 계산 (장중에 못 붙였어도 붙음), 1분봉이 없는 날은 있던 표시를 그대로 둠
+    con.execute("UPDATE watch_outcomes SET tags='길목 10,000(직접 지정)' WHERE grp='alley'")
+    con.executemany("INSERT INTO minute_bars VALUES (?,?,?,?,?,?,?,?)",
+                    [(iso(today), "263860", t, c, c, lo, c, v) for t, lo, c, v in bars])
+    con.commit()
+    watch.retag(con, cfg)
+    tags = con.execute("SELECT tags FROM watch_outcomes WHERE grp='alley'").fetchone()[0]
+    assert tags.endswith("털고회복(09:41 -0.7%·거래량 4.0배)")
+    assert watch.retag(con, cfg) == 0
+    con.execute("DELETE FROM minute_bars")
+    con.commit()
+    assert watch.retag(con, cfg) == 0
+    p = watch.write_excel(cfg, con, today, {"alley": aw.uni}, tmp_path / "w.xlsx")
+    cats = {x[2]: x[3] for x in openpyxl.load_workbook(p)["태그별성과"].iter_rows(min_row=2, values_only=True)
+            if x and x[0] == "④길목" and x[1] == "누적"}
+    assert cats["[길목] 털고 회복"] == 1 and cats["[길목] 털기 없음"] == 0
+
+
 def test_tag_split_keeps_number_and_paren_commas(tmp_path, monkeypatch):
     """표시 문자열: '7,854' 숫자 쉼표·괄호 안 쉼표에서 나누지 않음, 예전 '시장하락중(76, 최저 78)' 조각은 정리 (12-10 엑셀에서 발견)"""
     from stock100 import watch

@@ -46,6 +46,10 @@ DEFAULTS = {
                             # 매도소진→재유입 표시: 직전 30분(6회) 중 최소 5분 대금 ≤ 그날 평균 × 0.5, 지금 ≥ 그 최소 × 2.5 & 5억↑
                             "exhaust_window": 6, "exhaust_dry_ratio": 0.5, "exhaust_spike_ratio": 2.5,
                             "exhaust_min_spike_eok": 5.0,
+                            # 털고회복 표시: 매수 직전 20분 안 1분봉 저가가 길목 -0.2%~-3% 를 찍고 5분 안에 종가로 길목 회복,
+                            # 그 사이 1분 거래량 ≥ 그 전 30분 중간값 × 2 (shake_live = 장중 매수·보류 때 1분봉을 받아 바로 표시)
+                            "shake_window_min": 20, "shake_min_pct": 0.2, "shake_max_pct": 3.0,
+                            "shake_recover_min": 5, "shake_volume_ratio": 2.0, "shake_live": True,
                             # 직접 지정 골목 {종목코드: [가격, ...] 또는 [{price, stop, target}, ...]}
                             "manual": {}},
               },
