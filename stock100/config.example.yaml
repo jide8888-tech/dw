@@ -92,6 +92,7 @@ watch:                    # 장중 5분 감시 (python -m stock100 watch, 키움
       last_entry: "14:30"
       need_market_recover: true  # 시장꺾임·지수꺾임 뒤에는
       market_recover_pts: 10.0   #   상승비율이 그날 최저보다 10%p 이상 올라와야 매수 후보 (아니면 🟠 보류)
+      hold_on_weak_market: true  # 시장약세(상승비율 40% 이하, tags.market_weak_pct)일 때도 🟠 보류 — 넘으면 다시 봄
       exhaust_window: 6          # ⚡ 매도소진→재유입 표시: 직전 30분(5분 × 6) 중
       exhaust_dry_ratio: 0.5     #   가장 작은 5분 대금이 그날 평균의 절반 이하로 말랐다가
       exhaust_spike_ratio: 2.5   #   매수 때 5분 대금이 그 최소의 2.5배 이상

@@ -987,6 +987,9 @@ TAG_CATS = [("테마동반", _has("테마동반")), ("급락반등", _has("급�
             # ④ 길목 매수 후보: 시장 조건 (시장꺾임 뒤 상승비율이 최저보다 10%p 회복했나)
             ("[길목] 시장 회복 뒤", lambda r: r.get("grp") == "alley" and "시장하락중" not in (r.get("tags") or "")),
             ("[길목] 시장 하락 중(보류)", lambda r: r.get("grp") == "alley" and "시장하락중" in (r.get("tags") or "")),
+            ("[길목] 보류: 시장약세", lambda r: r.get("grp") == "alley" and "시장하락중(약세" in (r.get("tags") or "")),
+            ("[길목] 보류: 꺾임 뒤 회복 전", lambda r: r.get("grp") == "alley" and "시장하락중" in (r.get("tags") or "")
+             and "시장하락중(약세" not in (r.get("tags") or "")),
             # ④ 길목 매수 후보: 길목에 오기 전 5분 대금이 말랐다가 매수 때 크게 터졌나 (TJR 매도 소진 → 재유입)
             ("[길목] 매도소진→재유입", lambda r: r.get("grp") == "alley" and "매도소진" in (r.get("tags") or "")),
             ("[길목] 소진·재유입 없음", lambda r: r.get("grp") == "alley" and "매도소진" not in (r.get("tags") or "")),
