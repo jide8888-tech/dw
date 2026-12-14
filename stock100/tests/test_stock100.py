@@ -1410,7 +1410,7 @@ def test_alley_shakeout_then_recover_tag(tmp_path, monkeypatch):
     그 전 30분 중간값의 2배↑ (호가창 '매수잔량 한방에 털리고 재상승'). 신호 시각 봉은 보지 않음 (미래 정보 없음)"""
     import openpyxl
     import pandas as pd
-    from stock100 import alley, watch
+    from stock100 import alley, evaluate, sim, watch
     from stock100.util import iso
     cfg, con = _watch_env(tmp_path, monkeypatch, {"watch": {"groups": {"alley": {"manual": {"263860": [10000]}}}}})
 
@@ -1486,6 +1486,10 @@ def test_alley_shakeout_then_recover_tag(tmp_path, monkeypatch):
     cats = {x[2]: x[3] for x in openpyxl.load_workbook(p)["태그별성과"].iter_rows(min_row=2, values_only=True)
             if x and x[0] == "④길목" and x[1] == "누적"}
     assert cats["[길목] 털고 회복"] == 1 and cats["[길목] 털기 없음"] == 0
+    res = sim.simulate(evaluate.evaluate(con, cfg), cfg)            # D4 = D2 + 털고회복
+    d4 = [dd for dd in res["daily"] if dd["rule"].startswith("D4")]
+    assert [r["time"] for r in d4[0]["picks"]] == ["09:45"]
+    assert any(s["rule"].startswith("D4") and s["exit"] == "길목 손절·목표" and s["trades"] == 1 for s in res["summary"])
     ws = openpyxl.load_workbook(p)["길목매수기록"]                   # 어느 날 어느 종목이 털고회복이었나
     assert [c.value for c in ws[2]][:5] == ["2026-12-14", "09:45", "263860", "263860", "매수 후보"]   # 이름 없는 직접 지정 → 코드
     assert ws.cell(2, 13).value == "털고회복(09:41 -0.7%·거래량 4.0배)" and ws.cell(2, 13).fill.fgColor.rgb.endswith("C6EFCE")
