@@ -11,6 +11,8 @@
   🟠 매수 보류   : 반등 조건은 됐지만 시장이 꺾인 뒤(시장꺾임·지수꺾임) 아직 회복 전 — 상승비율이 그날 최저보다
                   10%p 이상 올라와야 매수 후보 (TJR: 시장 동반 하락은 시장이 돌아서야 반등. 12-07: 하락 중 매수 한진칼 -4.3%,
                   회복 뒤 에이엘로봇 +4.3%). 보류도 성과는 기록해 규칙 D(전부) 와 D2(시장 회복 뒤만) 를 비교한다.
+                  시장약세(거래대금 상위 100 중 오르는 종목 40% 이하)일 때도 보류 — 40% 를 넘으면 다시 봄
+                  (12-11 폭락일: 장 시작부터 약해 '꺾임'이 없어 통과한 길목 매수 7건 -3%손절+종가 평균 -2.28%).
   ⚡ 매도소진→재유입: 길목에 오기 전 5분 대금이 말랐다가 매수 때 크게 터짐
   🔁 털고회복   : 매수 직전 20분 안에 1분봉 저가가 길목 아래(-0.2%~-3%)를 찍고(손절·매수잔량 털기) 5분 안에 종가가
                   길목 위로 돌아왔고, 그때 1분 거래량이 그 전 30분 중간값의 2배↑ (호가창 '매수잔량 한방에 털리고 재상승'의
@@ -45,6 +47,7 @@ def acfg(cfg) -> dict:
             "first": a.get("first_entry", "09:10"), "last": a.get("last_entry", "14:30"),
             "level_days": int(a.get("level_days", 60)),
             "need_recover": bool(a.get("need_market_recover", True)), "recover": float(a.get("market_recover_pts", 10.0)),
+            "hold_weak": bool(a.get("hold_on_weak_market", True)),
             "ex_win": int(a.get("exhaust_window", 6)), "ex_dry": float(a.get("exhaust_dry_ratio", 0.5)),
             "ex_spike": float(a.get("exhaust_spike_ratio", 2.5)), "ex_min": float(a.get("exhaust_min_spike_eok", 5.0)) * 1e8,
             "sh_win": int(a.get("shake_window_min", 20)), "sh_min": float(a.get("shake_min_pct", 0.2)),
@@ -157,14 +160,21 @@ def manual_levels(cfg) -> dict[str, list[dict]]:
     return out
 
 
+def weak_pct(cfg) -> float:
+    return float(cfg["watch"].get("tags", {}).get("market_weak_pct", 40.0))
+
+
 def gate_from_state(cfg, st) -> tuple[bool, str]:
-    """길목 매수 시장 조건: 시장꺾임·지수꺾임이 없으면 통과. 있으면 상승비율이 그날 최저보다 recover %p 이상 회복해야 통과.
-    (통과 여부, 표시)"""
+    """길목 매수 시장 조건 (통과 여부, 표시).
+      시장약세(상승비율 ≤ 40%) 면 보류 → '시장하락중(약세 31%)'
+      시장꺾임·지수꺾임이 없으면 통과. 있으면 상승비율이 그날 최저보다 recover %p 이상 회복해야 통과"""
     from .watch import turn_tags
     a = acfg(cfg)
+    br, low = st.get("br"), st.get("br_low")
+    if a["hold_weak"] and br is not None and br <= weak_pct(cfg):
+        return False, f"시장하락중(약세 {br:.0f}%)"
     if not a["need_recover"] or not turn_tags(cfg["watch"].get("tags", {}), st):
         return True, ""
-    br, low = st.get("br"), st.get("br_low")
     if br is None or low is None:
         return True, ""
     if br >= low + a["recover"]:
@@ -432,8 +442,10 @@ def print_tick(cfg, res):
             print(f"   ⚪ 길목 이탈 {s['name']} {s['price']:,.0f}원 < {lv['price']:,.0f}원 -{acfg(cfg)['brk'] * 100:g}%")
         elif s["kind"] == "보류":
             why = next((t for t in split_tags(s["tags"]) if t.startswith("시장하락중")), "시장 하락 중")
+            again = (f"상승비율이 {weak_pct(cfg):g}% 를 넘으면" if "(약세" in why
+                     else f"상승비율이 최저보다 {acfg(cfg)['recover']:g}%p 오르면")
             print(f"   🟠 매수 보류 {s['name']}({s['code']}) {s['price']:,.0f}원 · 길목 {lv['price']:,.0f}원 반등이지만 "
-                  f"{why} → 상승비율이 최저보다 {acfg(cfg)['recover']:g}%p 오르면 다시 봄")
+                  f"{why} → {again} 다시 봄")
         else:
             tgt = f"{s['target']:,.0f}원 ({(s['target'] / s['price'] - 1) * 100:+.1f}%)" if s.get("target") else "없음"
             print(f"   🟢 매수 후보 {s['name']}({s['code']}) {s['price']:,.0f}원 {s['pct']:+.2f}% · 길목 {lv['price']:,.0f}원"

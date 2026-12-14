@@ -1292,6 +1292,64 @@ def test_alley_manual_levels_and_market_gate(tmp_path, monkeypatch):
     assert st["263860"].endswith("09:20 도착 → 09:30 매수 보류(시장 하락 중) → 10:30 매수 후보")
 
 
+def test_alley_weak_market_hold(tmp_path, monkeypatch):
+    """시장약세(상승비율 40% 이하)면 꺾임이 없어도 🟠 보류, 40% 를 넘으면 🟢 매수 (12-11: 장 시작부터 28~41% 라
+    '꺾임'이 없어 통과한 길목 매수 7건 -2.28%). 설정으로 끌 수 있고, 태그별성과에서 보류 이유를 나눠 봄"""
+    import openpyxl
+    import pandas as pd
+    from stock100 import alley, evaluate, sim, watch
+    cfg, con = _watch_env(tmp_path, monkeypatch, {"watch": {"groups": {"alley": {"manual": {
+        "263860": [{"price": 45300, "stop": 44000, "target": 50200}]}}}}})
+    st = lambda br, low=None, peak=None: {"br": br, "br_low": low if low is not None else br,
+                                          "br_peak": peak if peak is not None else br}
+    assert alley.gate_from_state(cfg, st(31)) == (False, "시장하락중(약세 31%)")
+    assert alley.gate_from_state(cfg, st(40)) == (False, "시장하락중(약세 40%)")
+    assert alley.gate_from_state(cfg, st(41)) == (True, "")
+    assert alley.gate_from_state(cfg, st(35, low=20, peak=60)) == (False, "시장하락중(약세 35%)")   # 회복해도 약세면 보류
+    assert alley.gate_from_state(cfg, st(64, low=64, peak=88)) == (False, "시장하락중(64·최저 64)")   # 기존 꺾임 보류 그대로
+    off = Config.load(None, {"data_dir": str(tmp_path), "watch": {"groups": {"alley": {"hold_on_weak_market": False}}}})
+    assert alley.gate_from_state(off, st(31)) == (True, "")
+
+    class Src:
+        def ohlcv(self, code, start, end):
+            return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+
+    class Feed:
+        cur = {}
+
+        def quotes(self, codes):
+            return pd.DataFrame([{"code": c, "name": c, "price": p, "pct": 0.0, "value": v, "strength": None}
+                                 for c, (p, v) in self.cur.items() if c in codes])
+
+    today = dt.date(2026, 12, 11)
+    for t, br in (("09:05", 30), ("09:15", 32), ("09:20", 33), ("09:25", 34), ("09:30", 35), ("09:35", 38), ("10:00", 45)):
+        con.execute("INSERT INTO market_tick (date, time, breadth) VALUES (?,?,?)", (watch.iso(today), t, br))
+    con.commit()
+    feed = Feed()
+    aw = alley.build(cfg, con, Src(), feed, today, dt.date(2026, 11, 20), quiet=True)
+    events = []
+    for hm, px, val in (("09:15", 46200, 1.0e9), ("09:20", 45500, 1.2e9), ("09:25", 45400, 1.35e9),
+                        ("09:30", 45700, 1.6e9), ("09:35", 45800, 1.9e9), ("10:00", 46000, 2.3e9),
+                        ("10:30", 46300, 2.5e9)):
+        feed.cur = {"263860": (px, val)}
+        events += [(hm, s["kind"], s["tags"]) for s in aw.tick(dt.datetime.combine(today, dt.time(int(hm[:2]), int(hm[3:]))))["signals"]]
+    assert events == [("09:20", "주목", "길목 45,300(직접 지정)"),
+                      ("09:30", "보류", "길목 45,300(직접 지정),시장하락중(약세 35%)"),
+                      ("10:00", "매수", "길목 45,300(직접 지정)")]
+    watch.retag(con, cfg)
+    tags = {r["time"]: r["tags"] for r in con.execute("SELECT time, tags FROM watch_outcomes WHERE grp='alley'")}
+    assert "시장하락중(약세 35%)" in tags["09:30"] and "시장하락중" not in tags["10:00"]
+    assert watch.retag(con, cfg) == 0
+    res = sim.simulate(evaluate.evaluate(con, cfg), cfg)
+    pk = {dd["rule"].split()[0]: [r["time"] for r in dd["picks"]] for dd in res["daily"]}
+    assert pk["D"] == ["09:30"] and pk["D2"] == ["10:00"]            # D = 먼저 온 보류 (같은 종목 하루 한 번)
+    p = watch.write_excel(cfg, con, today, {"alley": aw.uni}, tmp_path / "w.xlsx")
+    cats = {x[2]: x[3] for x in openpyxl.load_workbook(p)["태그별성과"].iter_rows(min_row=2, values_only=True)
+            if x and x[0] == "④길목" and x[1] == "누적"}
+    assert cats["[길목] 시장 하락 중(보류)"] == 1 and cats["[길목] 보류: 시장약세"] == 1
+    assert cats["[길목] 보류: 꺾임 뒤 회복 전"] == 0 and cats["[길목] 시장 회복 뒤"] == 1
+
+
 def test_alley_exhaustion_then_inflow_tag(tmp_path, monkeypatch):
     """⚡ 매도소진→재유입: 길목에 닿기 전 5분 대금이 말랐다가(그날 평균의 절반 이하) 매수 때 2.5배↑·5억↑ 터짐.
     지니언스 12-07 09:35 (47억→138억), 12-09 13:50 (17억→107억) 은 표시, 꾸준한 대금·작은 반등은 표시 안 함"""
