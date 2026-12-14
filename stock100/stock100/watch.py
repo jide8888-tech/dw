@@ -1043,8 +1043,9 @@ def write_excel(cfg, con, date, unis: dict, path):
     # 하루 2번 매매 시뮬레이션 (누적 전체 날짜)
     from .sim import write_sheet as _sim_sheet
     _sim_sheet(wb, cfg, con, evals["누적"], _sheet)
-    from .alley import write_sheet as _alley_sheet      # ④ 길목: 단골 종목·길목 가격·오늘 상태
-    _alley_sheet(wb, cfg, con, date, _sheet)
+    from .alley import write_history_sheet as _alley_hist, write_sheet as _alley_sheet
+    _alley_sheet(wb, cfg, con, date, _sheet)            # ④ 길목: 단골 종목·길목 가격·오늘 상태
+    _alley_hist(wb, cfg, evals["누적"], _sheet)          # ④ 길목 매수·보류 전체 기록 (털고회복·매도소진 표시와 결과)
 
     # 그룹별 실시간
     for g in GROUPS:
