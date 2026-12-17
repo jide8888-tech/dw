@@ -1135,6 +1135,21 @@ def test_two_trades_a_day_simulation(tmp_path, monkeypatch):
     assert (c["trades"], c["sum"], c["won"], c["win"]) == (2, 9.0, 180_000, 100.0)   # 1회 200만원 × 9%
     assert (a["first"], a["second"]) == (1.0, -3.0)                               # 앞 절반 날 / 뒤 절반 날
 
+    # E = B 먼저 + D2: 두 규칙 신호를 합쳐 시간순 2개, 같은 시각이면 B 먼저 (그날 B 가 올지는 미리 모름)
+    e1, e2 = "2026-12-07", "2026-12-10"
+    rows2 = [row(e1, "09:10", "S1", 90, 5, 2, 3), row(e1, "09:10", "L1", 90, 1, 1, 1, grp="alley"),
+             row(e1, "09:10", "S2", 88, 4, 1, 3), row(e1, "10:30", "L2", 70, 2, 1, 1, grp="alley"),
+             row(e2, "09:12", "L3", 60, -3, -1, -3, tags="시장하락중(약세 38%)", grp="alley"),     # 보류 → 빼기
+             row(e2, "09:15", "L4", 70, 10, 2, 3, grp="alley"), row(e2, "09:30", "S3", 90, -3, -1, -3),
+             row(e2, "09:30", "S4", 70, 2, 1, 1), row(e2, "09:40", "L5", 70, 1, 1, 1, grp="alley")]
+    res2 = sim.simulate(rows2, cfg)
+    pk2 = {(dd["rule"][0], dd["date"]): [r["code"] for r in dd["picks"]] for dd in res2["daily"]}
+    assert pk2[("E", e1)] == ["S1", "S2"]          # 09:10 B 둘 + D2 하나 → 같은 시각이면 B 먼저
+    assert pk2[("E", e2)] == ["L4", "S3"]          # D2 가 먼저 오면 D2, 그다음 B (S4 는 시장강세 아님)
+    e = {s["exit"]: s for s in res2["summary"] if s["rule"].startswith("E")}
+    assert (e["-3% 손절 + 종가 보유"]["trades"], e["-3% 손절 + 종가 보유"]["sum"]) == (4, 16.0)
+    assert "길목 손절·목표" not in e                 # B 신호에는 길목 손절·목표가 없음
+
 
 def test_alley_watch_levels_events_and_results(tmp_path, monkeypatch):
     """④ 길목: 단골 종목 고르기 → 일봉으로 길목(여러 번 받친 저가·매물대·급등일) → 도착·매수 후보·이탈,
