@@ -106,6 +106,18 @@ CREATE TABLE IF NOT EXISTS theme_members (      -- 키움 전체 테마의 구�
     theme TEXT, code TEXT, name TEXT, updated TEXT,
     PRIMARY KEY (theme, code)
 );
+CREATE TABLE IF NOT EXISTS e_picks (            -- 규칙 E 실시간 선택: 그날 1·2번째 (★E 표시, 자동매매)
+    date TEXT, time TEXT, seq INTEGER, code TEXT, name TEXT, rule TEXT, grp TEXT, price REAL, d_value REAL,
+    PRIMARY KEY (date, code)
+);
+CREATE TABLE IF NOT EXISTS auto_trades (        -- 자동매매 기록 (mode: dry 연습 / mock 모의투자 / real 실계좌)
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    date TEXT, mode TEXT, rule TEXT, code TEXT, name TEXT, grp TEXT, sig_time TEXT, sig_price REAL,
+    ord_qty INTEGER, qty INTEGER, buy_ord TEXT, buy_at TEXT, filled_at TEXT, buy_price REAL, stop_price REAL,
+    sell_ord TEXT, sell_reason TEXT, sell_sent TEXT, sell_hint REAL, sell_at TEXT, sell_price REAL,
+    pnl REAL, pnl_pct REAL, status TEXT, note TEXT,
+    UNIQUE (date, mode, code)
+);
 CREATE TABLE IF NOT EXISTS paper_trades (       -- Day 71~ 소액 매매 (모의)
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     date TEXT, code TEXT, stage TEXT, qty INTEGER, entry REAL, exit REAL,

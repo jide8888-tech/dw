@@ -37,10 +37,12 @@ sources:
 
 # API 키 (환경변수가 있으면 환경변수가 우선)
 #   DART_API_KEY, NAVER_CLIENT_ID, NAVER_CLIENT_SECRET, KRX_ID, KRX_PW,
-#   KIWOOM_APPKEY, KIWOOM_SECRETKEY
+#   KIWOOM_APPKEY, KIWOOM_SECRETKEY, KIWOOM_MOCK_APPKEY, KIWOOM_MOCK_SECRETKEY
 keys:
-  kiwoom_appkey: ""       # 키움 REST API (openapi.kiwoom.com) — 조회 전용, 주문 안 함
+  kiwoom_appkey: ""       # 키움 REST API (openapi.kiwoom.com) — 시세 조회 (+ trade.mode: real 일 때만 실계좌 주문)
   kiwoom_secretkey: ""
+  kiwoom_mock_appkey: ""  # 키움 모의투자용 앱 키 — trade.mode: mock 일 때 모의투자 서버로 주문 (시세는 위 실전 키로)
+  kiwoom_mock_secretkey: ""
   dart: ""
   naver_client_id: ""
   naver_client_secret: ""
@@ -166,6 +168,21 @@ watch:                    # 장중 5분 감시 (python -m stock100 watch, 키움
     market_drop_pts: 10.0   # 시장꺾임: 상승비율이 그날 그때까지 고점보다 10%p 이상 낮아짐 (12-02: 92% → 78%)
     index_drop_pct: 1.0     # 지수꺾임: 코스닥이 그날 고점보다 1%p 이상 내려옴
     upper_limit_pct: 29.5   # 상한가: 신호 때 +29.5% 이상이면 살 수 없으니 매수 신호·성과에서 뺌
+
+trade:                    # 규칙 E 자동매매 (watch 가 켜져 있을 때만). 점검: python -m stock100 trade
+  enabled: false          # true 여야 주문. false 면 콘솔에 ★E 1/2 표시만 (직접 매매할 때 참고)
+  mode: dry               # dry = 연습(주문 안 보냄, 시세로 체결된 셈 치고 기록) → mock = 키움 모의투자 → real = 실계좌
+  amount: 500000          # 한 종목에 쓸 금액 (원) — 100만원이면 50만원 × 하루 2건
+  max_trades: 2           # 하루 최대 매수 건수 (규칙 E 의 1·2번째 신호)
+  stop_pct: 3.0           # 실제 체결가 대비 -3% 이하면 시장가 손절
+  check_sec: 10           # 산 종목 현재가·잔고 확인 간격 (초, 5분 감시 사이사이)
+  buy_until: "15:00"      # 이 시각 이후 신호는 사지 않음
+  sell_time: "15:20"      # 이 시각 이후 남은 종목 시장가 매도 → 종가 동시호가(15:30)에서 체결
+  max_loss_total: 100000  # 누적 실현 손실이 이만큼이면 매수 중단 (모드별로 따로 셈)
+  exchange: KRX           # 주문 거래소 (종가 동시호가는 KRX)
+  fill_wait_min: 5        # 매수 주문 뒤 이 시간 안에 잔고에 안 생기면 실패 처리 (영웅문 미체결 확인)
+  resend_min: 3           # 매도 주문이 안 들어간 채(매매가능수량 그대로) 이 시간이 지나면 다시 주문
+  cost_pct: 0.25          # 엑셀 '비용 뺀 손익' 용 왕복 비용 추정 (수수료+세금, %)
 
 morning:                  # Day 41~: 새벽 예습
   queries: [특징주, 상한가, 공급계약, 수주, 합작, 세계 최초, 인수, 정부 지원]
