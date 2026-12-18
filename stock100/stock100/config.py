@@ -19,7 +19,8 @@ DEFAULTS = {
     "focus_sectors": {},
     "sources": {"prices": "auto", "news": ["google", "naver"]},
     "keys": {"dart": "", "naver_client_id": "", "naver_client_secret": "",
-             "krx_id": "", "krx_pw": "", "kiwoom_appkey": "", "kiwoom_secretkey": ""},
+             "krx_id": "", "krx_pw": "", "kiwoom_appkey": "", "kiwoom_secretkey": "",
+             "kiwoom_mock_appkey": "", "kiwoom_mock_secretkey": ""},     # 모의투자 주문용 (trade.mode: mock)
     "kiwoom": {"mock": False},
     "watch": {"interval_min": 5, "start": "09:00", "end": "15:30",
               "groups": {
@@ -81,6 +82,10 @@ DEFAULTS = {
                        "upper_limit_pct": 29.5},        # 상한가 = 신호 때 +29.5% 이상 (살 수 없음 → 매수 신호·성과에서 뺌)
               "exclude_upper_limit": True,
               "record_index": True},   # 5분마다 코스피·코스닥 지수 기록 (키움 ka20001)
+    # 규칙 E 자동매매 (trade.py) — 기본 꺼짐. mode: dry 연습(주문 안 보냄) → mock 키움 모의투자 → real 실계좌
+    "trade": {"enabled": False, "mode": "dry", "amount": 500_000, "max_trades": 2, "stop_pct": 3.0,
+              "check_sec": 10, "buy_until": "15:00", "sell_time": "15:20", "close_time": "15:30",
+              "max_loss_total": 100_000, "exchange": "KRX", "fill_wait_min": 5, "resend_min": 3, "cost_pct": 0.25},
     "morning": {"queries": ["특징주", "상한가", "공급계약", "수주"], "min_score": 2},
     "track": {"horizons": [1, 3, 5], "hit_pct": 3.0},
     "paper": {"enabled": True, "take_profit_pct": 3.0, "stop_loss_pct": 3.0, "max_per_day": 1},
@@ -94,6 +99,8 @@ ENV_KEYS = {
     "krx_pw": "KRX_PW",
     "kiwoom_appkey": "KIWOOM_APPKEY",
     "kiwoom_secretkey": "KIWOOM_SECRETKEY",
+    "kiwoom_mock_appkey": "KIWOOM_MOCK_APPKEY",
+    "kiwoom_mock_secretkey": "KIWOOM_MOCK_SECRETKEY",
 }
 
 

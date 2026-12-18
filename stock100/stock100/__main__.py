@@ -5,6 +5,7 @@
   python -m stock100 theme              # 거래대금 상위 + 고등락률 종목 테마 분석 → 엑셀
   python -m stock100 watch              # 장중 5분 감시 (09:00~15:30, 키움 필요)
   python -m stock100 kiwoom             # 키움 REST API 연결 점검
+  python -m stock100 trade              # 자동매매(규칙 E) 설정·계좌 연결·기록 확인 (주문 안 함)
   python -m stock100 update             # GitHub 최신 코드로 업데이트 (config.yaml·data 유지)
   python -m stock100 status             # 현재 단계와 누적 성과
   python -m stock100 demo               # 네트워크 없이 가짜 데이터로 전체 흐름 시연
@@ -156,6 +157,7 @@ def main(argv=None):
     p.add_argument("--demo", action="store_true", help="가짜 데이터로 하루치 감시 재생")
     p.add_argument("--report", action="store_true", help="장 마감 후: 1분봉 받아 신호 후 움직임·매도 방법 비교 엑셀 갱신")
     p.add_argument("--date", help="--report 날짜 YYYYMMDD (기본: 오늘)")
+    sp.add_parser("trade", help="자동매매(규칙 E) 설정·계좌 연결·기록 확인 (주문 안 함)")
     p = sp.add_parser("update", help="GitHub 최신 코드로 업데이트 (config.yaml·data 유지)")
     p.add_argument("--check", action="store_true", help="새 버전이 있는지만 확인")
     p.add_argument("--no-pip", action="store_true")
@@ -228,6 +230,9 @@ def _dispatch(app, a):
     elif a.cmd == "kiwoom":
         from .sources.kiwoom import check
         check(app.cfg)
+    elif a.cmd == "trade":
+        from .trade import check
+        check(app)
     elif a.cmd == "status":
         app.status()
 

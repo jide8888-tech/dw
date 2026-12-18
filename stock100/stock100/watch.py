@@ -1042,7 +1042,9 @@ def write_excel(cfg, con, date, unis: dict, path):
 
     # 하루 2번 매매 시뮬레이션 (누적 전체 날짜)
     from .sim import write_sheet as _sim_sheet
-    _sim_sheet(wb, cfg, con, evals["누적"], _sheet)
+    sim_res = _sim_sheet(wb, cfg, con, evals["누적"], _sheet)
+    from .trade import write_sheet as _trade_sheet
+    _trade_sheet(wb, cfg, con, sim_res, _sheet)        # 자동매매 기록 (있을 때만): 실제 체결 vs 시뮬레이션 E
     from .alley import write_history_sheet as _alley_hist, write_sheet as _alley_sheet
     _alley_sheet(wb, cfg, con, date, _sheet)            # ④ 길목: 단골 종목·길목 가격·오늘 상태
     _alley_hist(wb, cfg, evals["누적"], _sheet)          # ④ 길목 매수·보류 전체 기록 (털고회복·매도소진 표시와 결과)
@@ -1372,6 +1374,40 @@ def run(app, once=False, demo=False, list_only=False, clock=None, sleep=_time.sl
         return {**{g: wt.uni for g, wt in watchers.items()}, **({"alley": alley.uni} if alley else {})}
     path = cfg.sub("watch") / f"{iso(today)}_실시간감시.xlsx"
     step = dt.timedelta(minutes=w["interval_min"])
+    # 규칙 E: 그날 1·2번째 매수 신호에 ★E 표시, trade.enabled 면 자동매매 (trade.py)
+    from . import trade as _trade
+    picker = _trade.EPicker(cfg, con, today)
+    trader = None
+    tc = _trade.tcfg(cfg)
+    if tc["enabled"] and not demo:
+        if once:
+            print("[자동매매] --once 에서는 주문하지 않습니다 (손절·종가 매도를 지켜볼 수 없어서).")
+        else:
+            try:
+                trader = _trade.Trader(cfg, con, today, _trade.make_broker(cfg, src, feed, tc), feed, alarm=beep)
+                print(trader.banner())
+            except Exception as ex:
+                print(f"[자동매매] 시작하지 못해 주문 없이 감시만 합니다: {ex.__class__.__name__}: {str(ex)[:200]}")
+
+    def e_picks(results, t):
+        picks = picker.pick(results)
+        for p in picks:
+            print(picker.line(p, trader.label if trader else None))
+        if trader is not None and picks:
+            trader.buy(picks, t)
+
+    def wait(until):
+        """다음 5분 회차까지 기다림. 자동매매로 산 종목이 있으면 그 사이 check_sec 마다 손절·종가 매도 확인"""
+        while True:
+            left = (until - clock()).total_seconds()
+            if trader is None or left <= 1 or not trader.active():
+                sleep(max(1.0, left))
+                return
+            try:
+                trader.poll(clock())
+            except Exception as ex:
+                print(f"[warn] 자동매매 확인 실패: {ex.__class__.__name__}: {str(ex)[:200]}")
+            sleep(max(1.0, min(trader.check_sec, (until - clock()).total_seconds())))
 
     def one(t, final=False):
         extra = watchers["live"].bought_codes() if "live" in watchers else []
@@ -1384,9 +1420,11 @@ def run(app, once=False, demo=False, list_only=False, clock=None, sleep=_time.sl
     if demo:
         t = start
         while t <= end:
-            for res in one(t, final=(t + step > end)):
+            results = one(t, final=(t + step > end))
+            for res in results:
                 if res["signals"]:
                     print_tick(cfg, res)
+            e_picks(results, t)
             t += step
         print(f"  → {write_excel(cfg, con, today, unis_now(), path)}")
         return unis
@@ -1399,6 +1437,12 @@ def run(app, once=False, demo=False, list_only=False, clock=None, sleep=_time.sl
             sleep(max(1.0, (start - now).total_seconds()))
             continue
         if not once and now > end + dt.timedelta(minutes=1):
+            if trader is not None:
+                trader.finish(clock, sleep)
+                try:
+                    write_excel(cfg, con, today, unis_now(), path)
+                except Exception as ex:
+                    print(f"[warn] 엑셀 저장 실패: {ex}")
             print(f"[감시] 장 종료({w['end']}). 오늘 결과: {path}")
             break
         off = (now - start) % step
@@ -1416,6 +1460,7 @@ def run(app, once=False, demo=False, list_only=False, clock=None, sleep=_time.sl
                 print_tick(cfg, res)
             if w.get("beep") and any(s["kind"] == "매수" for res in results for s in res["signals"]):
                 beep()
+            e_picks(results, clock())
             write_excel(cfg, con, today, unis_now(), path)
         except Exception as ex:
             print(f"[warn] {now:%H:%M} 감시 실패: {ex.__class__.__name__}: {str(ex)[:200]}")
@@ -1423,7 +1468,7 @@ def run(app, once=False, demo=False, list_only=False, clock=None, sleep=_time.sl
             print(f"  → {path}")
             break
         nxt = start + step * (int((now - start) / step) + 1)
-        sleep(max(1.0, (nxt - clock()).total_seconds()))
+        wait(nxt)
     return unis
 
 

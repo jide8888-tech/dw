@@ -21,13 +21,22 @@ def _either(first, then):
     return f
 
 
+def e_parts(cfg):
+    """규칙 E 의 두 부분 (B, D2) — 시뮬레이션과 실시간 자동매매(trade.py)가 같은 기준을 쓰도록 한 곳에서 정의.
+    B = ①② 추격형 매수 신호 중 신호 때 상위 100 상승비율 ≥ 시장강세 기준(85%) / D2 = ④ 길목 매수 후보 중 시장하락중 아님"""
+    tg = cfg["watch"].get("tags", {})
+    strong = _strong({"strong": float(tg.get("market_strong_pct", 85.0))})
+    b = lambda r: r.get("grp") != "alley" and strong(r)
+    d2 = lambda r: r.get("grp") == "alley" and "시장하락중" not in (r.get("tags") or "")
+    return b, d2
+
+
 def rules(cfg) -> list[tuple[str, object]]:
     tg = cfg["watch"].get("tags", {})
     x = {"strong": float(tg.get("market_strong_pct", 85.0))}
     strong = _strong(x)
     chase = lambda r: r.get("grp") != "alley"         # A·B·C = ①② 추격형 신호, D = ④ 길목 매수 후보
-    b = lambda r: chase(r) and strong(r)
-    d2 = lambda r: r.get("grp") == "alley" and "시장하락중" not in (r.get("tags") or "")
+    b, d2 = e_parts(cfg)
     return [
         ("A 전체", chase),
         (f"B 시장강세({x['strong']:g}%↑)만", b),

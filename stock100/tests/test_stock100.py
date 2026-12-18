@@ -1525,3 +1525,292 @@ def test_tag_split_keeps_number_and_paren_commas(tmp_path, monkeypatch):
     watch.retag(con, cfg)
     assert con.execute("SELECT tags FROM watch_outcomes").fetchone()[0] == "길목 7,854(매물대),최근급등재상승"
     assert watch.retag(con, cfg) == 0
+
+
+def test_auto_trade_e_picker_and_dry_trader(tmp_path, monkeypatch, capsys):
+    """규칙 E 실시간 선택(★E 1/2) + 연습 자동매매: 매수 → 체결가 -3% 손절 / 15:20 종가 매도(15:30 가격) → 기록·엑셀,
+    다시 켜도 이어짐, 안전장치(15:00 이후·1주 가격·이미 가진 종목·누적 손실 한도)"""
+    import openpyxl
+    import pandas as pd
+    from stock100 import trade, watch
+    cfg, con = _watch_env(tmp_path, monkeypatch, {"trade": {"enabled": True, "mode": "dry"}})
+    d = dt.date(2026, 12, 21)
+    P = {"A": 10000, "B": 20000, "C": 5000, "D": 8000, "E": 3000}
+
+    class Feed:
+        def quotes(self, codes):
+            return pd.DataFrame([{"code": c, "name": "", "price": P[c], "pct": 1.0, "value": 1e9, "strength": 100}
+                                 for c in codes])
+
+    def sig(grp, code, kind="매수", br=None, tags="", dv=1e9, time="09:10"):
+        return {"grp": grp, "time": time, "code": code, "name": f"종목{code}", "kind": kind, "price": P[code],
+                "d_value": dv, "tags": tags, "breadth": br}
+
+    # ---- ★E 선택: 같은 시각이면 B(①② + 시장강세 85%↑) 먼저, ① 시장보통·④ 보류(시장하락중)·주목은 제외, 하루 2개
+    pk = trade.EPicker(cfg, con, d)
+    got = pk.pick([{"signals": [sig("live", "C", br=60), sig("alley", "D", kind="보류",
+                                                            tags="길목 8,000(지지),시장하락중(약세 31%)"),
+                                sig("alley", "B", dv=5e8), sig("live", "A", br=90), sig("live", "A", kind="주목", br=90)]}])
+    assert [(p["seq"], p["code"], p["rule"]) for p in got] == [(1, "A", "B"), (2, "B", "D2")]
+    assert pk.pick([{"signals": [sig("alley", "E", time="09:15")]}]) == []              # 이미 2개 → 3번째는 안 고름
+    assert "★ E 1/2 [B] 종목A(A) 10,000원 → 자동매수(연습)" in pk.line(got[0], "연습")
+    assert "자동매매 꺼짐" in pk.line(got[1])
+    assert [p["code"] for p in trade.EPicker(cfg, con, d).got] == ["A", "B"]              # 다시 켜도 이어짐
+    pk2 = trade.EPicker(cfg, con, dt.date(2026, 12, 22))                              # D2 끼리는 5분 대금 큰 쪽 먼저
+    got2 = pk2.pick([{"signals": [sig("alley", "D", dv=1e8), sig("alley", "E", dv=9e8),
+                                  sig("alley", "C", tags="시장하락중(64·최저 64)")]}])
+    assert [p["code"] for p in got2] == ["E", "D"]
+
+    # ---- 연습 매매: 건당 50만원 → A 50주, B 25주
+    feed, msgs = Feed(), []
+    at = lambda h, m, s=0: dt.datetime.combine(d, dt.time(h, m, s))
+    tr = trade.Trader(cfg, con, d, trade.make_broker(cfg, None, feed), feed, out=msgs.append)
+    assert "연습" in tr.banner() and "500,000원" in tr.banner() and "-3%" in tr.banner()
+    tr.buy(got, at(9, 10, 20))
+    rows = {r["code"]: r for r in tr.rows()}
+    assert rows["A"]["status"] == "매수주문" and (rows["A"]["qty"], rows["B"]["qty"]) == (50, 25)
+    tr.poll(at(9, 10, 30))
+    a = tr.rows("AND code='A'")[0]
+    assert (a["status"], a["buy_price"], a["stop_price"]) == ("보유", 10000, 9700)
+    P["A"] = 9750
+    tr.poll(at(9, 30))
+    assert tr.rows("AND code='A'")[0]["status"] == "보유"                              # -2.5% 는 아직
+    P["A"] = 9650
+    tr.poll(at(9, 40))
+    tr.poll(at(9, 40, 10))
+    a = tr.rows("AND code='A'")[0]
+    assert (a["status"], a["sell_reason"], a["sell_price"], a["pnl"], a["pnl_pct"]) == ("완료", "손절", 9650, -17500, -3.5)
+
+    # 다시 켬 → 들고 있는 B 를 이어서 지켜봄. 15:20 종가 매도 주문 → 15:30 가격으로 체결
+    tr = trade.Trader(cfg, con, d, trade.make_broker(cfg, None, feed), feed, out=msgs.append)
+    assert any("이어서 지켜볼 종목 1개: 종목B(보유)" in m for m in msgs)
+    P["B"] = 21000
+    tr.poll(at(15, 20, 5))
+    b = tr.rows("AND code='B'")[0]
+    assert (b["status"], b["sell_reason"]) == ("매도주문", "종가")
+    P["B"] = 21400
+    tr.poll(at(15, 25))
+    assert tr.rows("AND code='B'")[0]["status"] == "매도주문"                          # 동시호가 체결 기다림
+    tr.poll(at(15, 30, 20))
+    b = tr.rows("AND code='B'")[0]
+    assert (b["status"], b["sell_price"], b["pnl"], b["pnl_pct"]) == ("완료", 21400, 35000, 7.0)
+    assert not tr.active() and tr.loss_total() == 17500
+    tr.finish(lambda: at(15, 31), lambda s: None)
+    assert "오늘 2건 · 손익 +17,500원" in msgs[-1]
+
+    # ---- 엑셀 '자동매매' 시트 (하루2회시뮬레이션 다음)
+    p = watch.write_excel(cfg, con, d, {}, tmp_path / "w.xlsx")
+    wb = openpyxl.load_workbook(p)
+    assert wb.sheetnames[:3] == ["성과비교", "하루2회시뮬레이션", "자동매매"]
+    vals = [[c.value for c in row] for row in wb["자동매매"].iter_rows(min_row=2)]
+    ra = next(v for v in vals if v[3] == "종목A")
+    assert (ra[1], ra[2], ra[8], ra[9], ra[15], ra[16], ra[20]) == ("연습", "B", 10000, 0, "손절", -17500, "완료")
+    assert any(str(v[0]).startswith("연습 누적: 끝난 매매 2건 · 이익 1건 (50%) · 손익 +17,500원") for v in vals if v[0])
+
+    # ---- 안전장치
+    d4 = dt.date(2026, 12, 23)
+    at4 = lambda h, m: dt.datetime.combine(d4, dt.time(h, m))
+    mk = lambda code, price, t="09:30": {"time": t, "seq": 1, "code": code, "name": code, "rule": "D2", "grp": "alley",
+                                         "price": price}
+    br4 = trade.make_broker(cfg, None, feed)
+    br4.hold["E"] = {"qty": 10, "avg": 3000}                                          # 직접 사 둔 종목
+    tr4 = trade.Trader(cfg, con, d4, br4, feed, out=msgs.append)
+    tr4.buy([mk("E", 3000)], at4(9, 30))
+    tr4.buy([mk("X", 600000)], at4(9, 31))
+    tr4.buy([mk("C", 5000, "15:05")], at4(15, 5))
+    note = {r["code"]: (r["status"], r["note"]) for r in tr4.rows()}
+    assert note["E"][0] == note["X"][0] == note["C"][0] == "건너뜀"
+    assert "이미 있는 종목" in note["E"][1] and "1주 600,000원" in note["X"][1] and "15:00 이후" in note["C"][1]
+    con.execute("INSERT INTO auto_trades (date, mode, code, name, status, pnl) VALUES "
+                "('2026-12-01', 'dry', 'Z', '손실', '완료', -120000)")
+    tr4.buy([mk("D", 8000)], at4(9, 35))
+    assert "누적 손실 -102,500원" in tr4.rows("AND code='D'")[0]["note"]
+    assert not tr4.active()
+
+    # ---- 점검 명령 (python -m stock100 trade)
+    import types
+    trade.check(types.SimpleNamespace(cfg=cfg, con=con, src=None))
+    out = capsys.readouterr().out
+    assert "켜짐 · 모드 dry = 연습" in out and "연습: 기록" in out
+
+
+def test_auto_trade_kiwoom_orders_with_fake_server(tmp_path, monkeypatch):
+    """키움 주문·잔고·체결 형식 (kt10000/kt10001 시장가, kt00018, ka10076) + 모의투자 흐름:
+    체결가 = 주문번호별 체결 평균 / 매도 주문이 걸려 있으면 두 번 안 팖 / 외부 매도(자동감시주문) 감지 /
+    손절 주문이 안 들어갔으면 다시 주문 / 매수 주문 오류 → 그날 매수 중단 → 5분 안에 체결 없으면 실패"""
+    import json as _json
+    import pandas as pd
+    import pytest
+    from stock100 import trade
+    from stock100.sources import kiwoom as kw
+    cfg, con = _watch_env(tmp_path, monkeypatch, {"trade": {"enabled": True, "mode": "mock"},
+                                                  "keys": {"kiwoom_mock_appkey": "MA", "kiwoom_mock_secretkey": "MS"}})
+
+    class R:
+        def __init__(self, data):
+            self._d, self.headers, self.status_code = data, {}, 200
+            self.content = _json.dumps(data).encode()
+            self.text = self.content.decode()
+
+        def json(self):
+            return self._d
+
+    acct, fills, sent, fail = {}, [], [], {}
+
+    def fake_post(self, url, headers=None, json=None, timeout=None):
+        if url.endswith("/oauth2/token"):
+            assert url.startswith(kw.MOCK) and json["appkey"] == "MA"                # 모의투자 서버 · 모의투자 키
+            return R({"token": "T", "expires_dt": "29991231235959", "return_code": 0})
+        api = headers["api-id"]
+        if api in ("kt10000", "kt10001"):
+            assert url == kw.MOCK + "/api/dostk/ordr"
+            sent.append((api, dict(json)))
+            if fail.get(api):
+                return R({"return_code": 20, "return_msg": fail[api]})
+            no, code, q = len(sent), json["stk_cd"], int(json["ord_qty"])
+            if api == "kt10000":
+                acct[code] = [q, q, 99999.0]
+                fills.extend([{"ord_no": str(no), "stk_cd": code, "cntr_pric": "+10030", "cntr_qty": str(q - 1)},
+                              {"ord_no": str(no), "stk_cd": code, "cntr_pric": "+10100", "cntr_qty": "1"},
+                              {"ord_no": "77", "stk_cd": code, "cntr_pric": "+50000", "cntr_qty": "9"}])  # 다른 주문
+            else:
+                acct[code][1] -= q                                                      # 매도 주문 → 매매가능수량 잠김
+            return R({"ord_no": f"{no:07d}", "dmst_stex_tp": "KRX", "return_code": 0, "return_msg": "정상"})
+        if api == "kt00018":
+            assert url == kw.MOCK + "/api/dostk/acnt" and json == {"qry_tp": "1", "dmst_stex_tp": "KRX"}
+            if fail.get(api):
+                return R({"return_code": 1, "return_msg": fail[api]})
+            return R({"tot_evlt_amt": "0", "acnt_evlt_remn_indv_tot": [
+                {"stk_cd": "A" + c, "stk_nm": f"종목{c}", "rmnd_qty": f"{q:015d}", "trde_able_qty": f"{s:015d}",
+                 "pur_pric": f"{a:015.0f}"} for c, (q, s, a) in acct.items()], "return_code": 0})
+        if api == "ka10076":
+            assert json["qry_tp"] == "1"
+            return R({"cntr": [f for f in fills if f["stk_cd"] == json["stk_cd"]], "return_code": 0})
+        raise AssertionError(api)
+
+    monkeypatch.setattr(kw.requests.Session, "post", fake_post)
+    monkeypatch.setattr(kw.time, "sleep", lambda s: None)
+
+    class Feed:
+        px = {"111111": 10000, "222222": 10000, "333333": 10000, "444444": 10000}
+
+        def quotes(self, codes):
+            return pd.DataFrame([{"code": c, "price": self.px[c]} for c in codes])
+
+    feed, msgs = Feed(), []
+    br = trade.make_broker(cfg, None, feed)
+    assert isinstance(br, trade.KiwoomBroker) and br.label == "모의투자" and br.c.base == kw.MOCK
+    d = dt.date(2026, 12, 21)
+    at = lambda h, m, s=0: dt.datetime.combine(d, dt.time(h, m, s))
+    mk = lambda code, t="09:10": {"time": t, "seq": 1, "code": code, "name": f"종목{code}", "rule": "B", "grp": "live",
+                                  "price": 10000}
+    tr = trade.Trader(cfg, con, d, br, feed, out=msgs.append)
+    assert "키움 모의투자 서버로 주문" in tr.banner()
+    tr.buy([mk("111111")], at(9, 10, 15))
+    assert sent[0] == ("kt10000", {"dmst_stex_tp": "KRX", "stk_cd": "111111", "ord_qty": "50", "ord_uv": "",
+                                   "trde_tp": "3", "cond_uv": ""})
+    tr.poll(at(9, 10, 25))
+    r = tr.rows()[0]
+    bp = round((49 * 10030 + 10100) / 50, 2)                     # 주문번호(0000001 ↔ 1) 체결 평균, 잔고 평균가보다 우선
+    assert (r["status"], r["buy_ord"], r["buy_price"], r["stop_price"]) == ("보유", "0000001", bp, round(bp * 0.97, 2))
+
+    # 영웅문 자동감시주문이 매도 주문을 걸어 둠(매매가능수량 0) → 손절가 아래여도 프로그램은 다시 안 팖
+    acct["111111"][1] = 0
+    feed.px["111111"] = 9000
+    tr.poll(at(9, 30))
+    assert [s for s in sent if s[0] == "kt10001"] == []
+    del acct["111111"]                                            # 그 주문이 체결돼 잔고에서 사라짐
+    tr.poll(at(9, 30, 10))
+    r = tr.rows()[0]
+    assert (r["status"], r["sell_price"]) == ("완료", 9000) and r["sell_reason"].startswith("외부 매도")
+    assert "추정" in r["note"] and r["pnl"] == round((9000 - bp) * 50)
+
+    # 프로그램 손절: 주문이 안 들어간 채(매매가능수량 다시 50) 3분 지나면 다시 주문, 체결되면 그 주문번호 체결가로 마감
+    tr.buy([mk("222222", "10:00")], at(10, 0, 5))
+    tr.poll(at(10, 0, 15))
+    stop = tr.rows("AND code='222222'")[0]["stop_price"]
+    feed.px["222222"] = 9700
+    tr.poll(at(10, 20))
+    assert sent[-1][0] == "kt10001" and sent[-1][1]["ord_qty"] == "50" and sent[-1][1]["trde_tp"] == "3" and 9700 <= stop
+    n_sell = len(sent)
+    acct["222222"][1] = 50                                        # 주문이 거부·취소돼 잠금이 풀림
+    tr.poll(at(10, 21))
+    assert len(sent) == n_sell                                    # 3분 전에는 기다림
+    tr.poll(at(10, 23, 30))
+    assert len(sent) == n_sell + 1 and sent[-1][0] == "kt10001"
+    sell_no = str(len(sent))
+    del acct["222222"]
+    fills.append({"ord_no": sell_no, "stk_cd": "222222", "cntr_pric": "9680", "cntr_qty": "50"})
+    tr.poll(at(10, 23, 40))
+    r = tr.rows("AND code='222222'")[0]
+    assert (r["status"], r["sell_reason"], r["sell_price"]) == ("완료", "손절", 9680)
+
+    # 매수 주문 오류 → 그날 자동매수 중단 (다음 신호는 주문 안 함) → 5분 안에 잔고에 안 생기면 실패
+    d2 = dt.date(2026, 12, 22)
+    at2 = lambda h, m, s=0: dt.datetime.combine(d2, dt.time(h, m, s))
+    tr2 = trade.Trader(cfg, con, d2, br, feed, out=msgs.append)
+    fail["kt10000"] = "주문가능금액을 초과합니다"
+    n_buy = sum(s[0] == "kt10000" for s in sent)
+    tr2.buy([mk("333333")], at2(9, 10))
+    tr2.buy([mk("444444", "09:15")], at2(9, 15))
+    assert sum(s[0] == "kt10000" for s in sent) == n_buy + 1
+    r3, r4 = tr2.rows()
+    assert r3["status"] == "매수주문" and "주문가능금액" in r3["note"] and tr2.halted
+    assert r4["status"] == "건너뜀" and "중단" in r4["note"]
+    tr2.poll(at2(9, 14))
+    assert tr2.rows("AND code='333333'")[0]["status"] == "매수주문"
+    tr2.poll(at2(9, 15, 1))
+    assert tr2.rows("AND code='333333'")[0]["status"] == "실패" and not tr2.active()
+
+    # 빈 계좌를 '조회할 내역이 없습니다' 오류로 주면 = 보유 없음 / 다른 오류는 그대로 오류
+    fail["kt00018"] = "조회할 내역이 없습니다"
+    assert br.holdings() == {}
+    fail["kt00018"] = "토큰이 유효하지 않습니다"
+    with pytest.raises(kw.KiwoomError):
+        br.holdings()
+
+    # 키 확인: 모의투자 키 없음 / 실계좌인데 kiwoom.mock: true / 잘못 적은 mode
+    c2 = Config.load(None, {"data_dir": str(tmp_path), "trade": {"mode": "mock"}})
+    with pytest.raises(RuntimeError, match="모의투자 주문용 키"):
+        trade.make_broker(c2, None, feed)
+    c3 = Config.load(None, {"data_dir": str(tmp_path), "trade": {"mode": "real"}, "kiwoom": {"mock": True}})
+    with pytest.raises(RuntimeError, match="실전 키로만"):
+        trade.make_broker(c3, None, feed)
+    with pytest.raises(ValueError, match="dry / mock / real"):
+        trade.make_broker(Config.load(None, {"data_dir": str(tmp_path), "trade": {"mode": "rael"}}), None, feed)
+
+
+def test_watch_run_with_dry_auto_trade(tmp_path, monkeypatch):
+    """watch 하루 실행 + 연습 자동매매: ★E 2개 → 매수 → 5분 감시 사이 10초마다 확인 → 장 마감 때 모두 정리,
+    5분 간격은 그대로"""
+    import openpyxl
+    from stock100 import watch
+    from stock100.__main__ import App
+    from stock100.util import iso
+    monkeypatch.chdir(tmp_path)
+    cfg = Config.load(None, {"data_dir": str(tmp_path), "sources": {"prices": "demo"},
+                             "watch": {"tags": {"market_strong_pct": 0.0},          # 데모에서도 B 가 나오게
+                                       "groups": {"expected": {"enabled": False}}},
+                             "trade": {"enabled": True, "mode": "dry"}})
+    app = App(cfg)
+    feed = watch.DemoFeed()
+    monkeypatch.setattr(watch, "_feed", lambda a, demo: feed)
+    monkeypatch.setattr(watch, "ensure_history", lambda *a, **k: watch._demo_history(cfg, app.con, app.src, a[3]))
+    today = dt.date.today()
+    now = [dt.datetime.combine(today, dt.time(8, 59))]
+    slept = []
+
+    def sleep(sec):
+        slept.append(sec)
+        now[0] += dt.timedelta(seconds=sec + 2)
+
+    watch.run(app, clock=lambda: now[0], sleep=sleep)
+    picks = [dict(r) for r in app.con.execute("SELECT * FROM e_picks WHERE date=? ORDER BY seq", (iso(today),))]
+    trades = [dict(r) for r in app.con.execute("SELECT * FROM auto_trades WHERE date=?", (iso(today),))]
+    assert [p["seq"] for p in picks] == [1, 2] and {p["code"] for p in picks} == {t["code"] for t in trades}
+    assert all(t["status"] == "완료" and t["sell_reason"] in ("손절", "종가") and t["pnl"] is not None for t in trades)
+    assert any(s == 10 for s in slept)                            # 산 뒤에는 10초마다 확인
+    times = [r[0] for r in app.con.execute("SELECT DISTINCT time FROM watch_ticks2 ORDER BY time")]
+    assert times[0] == "09:00" and times[-1] == "15:30" and len(times) == 79
+    p = cfg.sub("watch") / f"{iso(today)}_실시간감시.xlsx"
+    assert "자동매매" in openpyxl.load_workbook(p).sheetnames
